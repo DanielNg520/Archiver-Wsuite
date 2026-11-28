@@ -4,11 +4,13 @@ Single agent doc for this repo. Read first. Traps: `CLAUDE.md`. Architecture: `R
 
 ## Findings
 
-- None open.
+F26 [high · 1 · 2026-11-28] platforms.py:558,:1125: detector on logger `gallery_dl` misses `twitter`/`instagram` errors; X circuit and gone detection blind; fix in [lanes ADR](Per-platform-loop-lanes-adr.md) L1 (verified)
+F27 [low · 1 · 2026-11-28] media_prep.py `_unhide`: `os.replace` overwrites visible same-name file; hidden staged debris never reaped, blocks `prune_empty_dirs` (suspected)
+F28 [low · 1 · 2026-11-28] recorder/config.py `split_seconds`: re-warns every access on bad `split_minutes`; double-parsed; bool `true` becomes 1 minute (suspected)
 
 ## Commands
 
-- Tests: `python tools/setup_test_venv.py` once, then `PYTHONPATH="core:archiver:recorder:dispatcher:ops" PYTHONUTF8=1 .venv-test/bin/python3 tests/test_seams.py` (303 checks).
+- Tests: `python tools/setup_test_venv.py` once, then `PYTHONPATH="core:archiver:recorder:dispatcher:ops" PYTHONUTF8=1 .venv-test/bin/python3 tests/test_seams.py` (306 checks).
 - Ops selftests: `PYTHONPATH=core:ops PYTHONUTF8=1 .venv-test/bin/python3 -m ops._selftest_bot` (also `_selftest_bot_p2`, `_selftest_health`); not in `test_seams.py`.
 - Selftests: `PYTHONPATH=core:recorder PYTHONUTF8=1 .venv-test/bin/python3 -m recorder._selftest_<name>`; same pattern per package.
 - Deploy: all tools are editable `uv tool` installs; `ops restart <worker>` makes source edits live. `ops health` before and after.
@@ -101,11 +103,9 @@ Single agent doc for this repo. Read first. Traps: `CLAUDE.md`. Architecture: `R
 - Archiver stack is Fedora-only: Mac repo copies, config dirs and Gemini project state deleted; Fedora is the sole deployment (owner, 2026-10-14).
 - Recorder split mode splits by duration (`split_minutes`, default 15, `0` = off; code `split_seconds`) into ordered album parts regardless of size (owner, 2026-11-21).
 - Live recorder `split_minutes = 20` in `$CONFIG/recorder/config.toml`; code default stays 15 (owner, 2026-11-21).
-- Per-platform loop lanes deferred as a future problem; F24 goes first (owner, 2026-11-21).
+- Loop lanes, X fixes, quiet window and bot-detection protocol: decisions live in [Per-platform-loop-lanes-adr.md](Per-platform-loop-lanes-adr.md).
+- X priority re-injection every 4h only: live `.env` `ARCHIVER_PRIORITY_REINJECT_S=14400`, `ARCHIVER_PRIORITY_REINJECT_USERS=0`; code defaults unchanged (owner, 2026-11-28).
 
-## Ask owner
-
-- None open.
 
 ## Index
 
@@ -115,11 +115,14 @@ Single agent doc for this repo. Read first. Traps: `CLAUDE.md`. Architecture: `R
 - `recorder/` TikTok live recorder: `state.py` loop, `capture.py` yt-dlp, `platforms/` URL resolve + browser fallback, `startup_sweep.py`.
 - `ops/` CLI: install/load/unload/restart/health/watch/update/logrotate/bot; `bot/` ARC Telegram bot (`catalog` command table, `actions` confirm/run, `loop`, `telegram`, `state`); `RUNBOOK.md`.
 - `tests/` `tests/test_seams.py` is the seams runner over `tests/seams/` (topic modules + `_harness.py`), plus the dispatcher stall-backoff test. `tools/` one-off migration/maintenance scripts.
-- Docs: `README.md`, `DESIGN.md`, `USER-GUIDE.md`, `AUTOMATION.md`, `ops/RUNBOOK.md`, per-package `README.md`, `CLAUDE.md`.
+- Docs: `README.md`, `DESIGN.md`, `USER-GUIDE.md`, `AUTOMATION.md`, `ops/RUNBOOK.md`, per-package `README.md`, `CLAUDE.md`, `Per-platform-loop-lanes-adr.md`.
 
 ## Carryover
 
-Last audit: 2026-11-21 wrap-up (audited through `f2169d1`; 1 new finding).
+Last audit: 2026-11-28 wrap-up (audited through `db1da35`; 3 new findings).
+
+### [Per-platform-loop-lanes-adr.md](Per-platform-loop-lanes-adr.md) — Proposed; phases L1-L5
+- **Next:** L1 (X detector logger, gone signals and strikes, gap skip) as the first TriAPI dispatch task; new session.
 
 - Audit 2026-10-14 (65ba6fb..HEAD): reconnect wedge and stall-header fixes verified; F11-F18 logged above; fast_upload "new file_id per retry" refuted as stated.
 - Telethon-internal auto-reconnect re-sends the pending ping, so only the manual `_force_reconnect` path needed the `_ping` reset (source read, Telethon 1.45).
