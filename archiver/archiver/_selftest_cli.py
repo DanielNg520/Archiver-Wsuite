@@ -11,6 +11,7 @@ a temp config.toml; every scenario builds its own temp dir and closes its
 store before returning.
 """
 import builtins
+from datetime import datetime, timedelta, timezone
 import io
 import logging
 import os
@@ -27,7 +28,9 @@ sys.path.insert(0, str(_repo / "archiver"))
 
 from core import ItemStore, PolicyStore  # noqa: E402
 import archiver.cli as cli              # noqa: E402
+import archiver.cookies as cookies      # noqa: E402
 import archiver.loop_state as loop_state  # noqa: E402
+import core.browser_cookies as browser_cookies  # noqa: E402
 
 OK = "✓"
 _checks = 0
@@ -613,6 +616,236 @@ def scenario_cmd_migrate() -> None:
           f"cmd_migrate: managed env keys restored to snapshot, got {current_managed!r}")
 
 
+def scenario_cmd_cookies_seed() -> None:
+    import core.browser_cookies as browser_cookies
+
+    parser = cli.build_parser()
+    args_ig = parser.parse_args(["cookies", "seed"])
+    check(args_ig.ck_cmd == "seed", "cmd_cookies seed: default ck_cmd is seed")
+    check(args_ig.platform == "instagram", "cmd_cookies seed: default platform is instagram")
+    check(args_ig.timeout == 300.0, "cmd_cookies seed: default timeout is 300.0")
+
+    args_tt = parser.parse_args(["cookies", "seed", "--platform", "tiktok", "--timeout", "60"])
+    check(args_tt.ck_cmd == "seed", "cmd_cookies seed: tiktok ck_cmd is seed")
+    check(args_tt.platform == "tiktok", "cmd_cookies seed: --platform tiktok parsed")
+    check(args_tt.timeout == 60.0, "cmd_cookies seed: --timeout 60 parsed as 60.0")
+
+    tmp = Path(tempfile.mkdtemp())
+    db = ItemStore.open(str(tmp / "suite.db"))
+    store = PolicyStore(tmp / "config.toml")
+    orig_seed = browser_cookies.seed_cookies_interactive
+    try:
+        cfg = _make_config(tmp, store)
+        cfg.instagram = None
+        cfg.tiktok = None
+        check(cli.cmd_cookies(args_ig, cfg, db) == 2,
+              "cmd_cookies seed: unconfigured instagram returns 2")
+        check(cli.cmd_cookies(args_tt, cfg, db) == 2,
+              "cmd_cookies seed: unconfigured tiktok returns 2")
+
+        ig_cookies = str(tmp / "ig.txt")
+        cfg.instagram = types.SimpleNamespace(cookies_file=ig_cookies, browser="firefox")
+        captured: dict[str, object] = {}
+
+        def fake_seed(*f_args, **f_kwargs) -> int:
+            captured["args"] = f_args
+            captured["kwargs"] = f_kwargs
+            return 4
+
+        browser_cookies.seed_cookies_interactive = fake_seed
+        rc = cli.cmd_cookies(args_ig, cfg, db)
+        check(rc == 0, "cmd_cookies seed: configured instagram returns 0")
+        check(captured.get("args") == (
+            ig_cookies,
+            "https://www.instagram.com/accounts/login/",
+            {"sessionid", "ds_user_id"},
+        ), f"cmd_cookies seed: forwarded positional args, got {captured.get('args')!r}")
+        check(captured.get("kwargs") == {
+            "browser": "firefox",
+            "timeout_s": 300.0,
+        }, f"cmd_cookies seed: forwarded kwargs, got {captured.get('kwargs')!r}")
+    finally:
+        browser_cookies.seed_cookies_interactive = orig_seed
+        db.close()
+
+
+def scenario_ig_keepalive() -> None:
+    tmp = Path(tempfile.mkdtemp())
+    db = ItemStore.open(str(tmp / "suite.db"))
+    store = PolicyStore(tmp / "config.toml")
+    cfg = _make_config(tmp, store)
+    cfg.instagram = types.SimpleNamespace(
+        cookies_file=str(tmp / "ig.txt"),
+        browser="firefox",
+        download_mode="hybrid",
+    )
+    cfg.log_file = str(tmp / "logs" / "archiver.log")
+    cfg.db_path = str(tmp / "suite.db")
+
+    orig_simulate = browser_cookies.simulate_human_browsing
+    orig_refresh = cookies.maybe_refresh_instagram_cookies
+    orig_cmd_run = cli.cmd_run
+    orig_sleep = time.sleep
+    orig_write_running = loop_state.write_running
+    orig_write_sleeping = loop_state.write_sleeping
+    orig_scan_done = loop_state.scan_done
+    orig_clear = loop_state.clear
+
+    sim_calls: list[tuple[tuple, dict]] = []
+    sim_outcome: list[object] = [True]
+
+    def fake_simulate(*args, **kwargs):
+        sim_calls.append((args, kwargs))
+        outcome = sim_outcome[0]
+        if isinstance(outcome, BaseException):
+            raise outcome
+        return outcome
+
+    try:
+        browser_cookies.simulate_human_browsing = fake_simulate
+
+        # 0. Hybrid mode (default) skips standalone keepalive
+        sim_calls.clear()
+        sim_outcome[0] = True
+        ok = cookies.maybe_refresh_instagram_cookies(cfg, db)
+        check(ok is False, "ig keepalive: hybrid mode returns False")
+        check(len(sim_calls) == 0, "ig keepalive: hybrid mode skips simulate_human_browsing")
+
+        cfg.instagram.download_mode = "gallery-dl"
+
+        # 1. Never refreshed + default download_enabled (True)
+        sim_calls.clear()
+        sim_outcome[0] = True
+        ok = cookies.maybe_refresh_instagram_cookies(cfg, db)
+        check(ok is True, "ig keepalive: initial refresh returns True")
+        check(len(sim_calls) == 1, "ig keepalive: initial refresh calls simulate_human_browsing once")
+        c_args, c_kwargs = sim_calls[0]
+        check(
+            c_args[0] == cfg.instagram.cookies_file and c_args[1:] == ("https://www.instagram.com/",),
+            f"ig keepalive: forwarded positional args, got {c_args!r}",
+        )
+        check(
+            c_kwargs.get("browser") == "firefox",
+            f"ig keepalive: forwarded browser='firefox', got {c_kwargs.get('browser')!r}",
+        )
+        check(
+            c_kwargs.get("required_cookies") == {"sessionid", "csrftoken", "ds_user_id"},
+            f"ig keepalive: forwarded required_cookies, got {c_kwargs.get('required_cookies')!r}",
+        )
+        check(
+            c_kwargs.get("blocked_url_parts") == ("/accounts/login/", "/challenge/"),
+            f"ig keepalive: forwarded blocked_url_parts, got {c_kwargs.get('blocked_url_parts')!r}",
+        )
+        check(
+            bool(db.meta_get("instagram_last_cookie_refresh")),
+            "ig keepalive: timestamp written to db meta",
+        )
+
+        # 2. Recent refresh (<12h ago)
+        recent_ts = (datetime.now(timezone.utc) - timedelta(hours=1)).isoformat()
+        db.meta_set("instagram_last_cookie_refresh", recent_ts)
+        sim_calls.clear()
+        ok = cookies.maybe_refresh_instagram_cookies(cfg, db)
+        check(ok is False, "ig keepalive: recent refresh returns False")
+        check(len(sim_calls) == 0, "ig keepalive: recent refresh skips simulate_human_browsing")
+
+        # 3. Disabled by policy even with >48h old timestamp
+        old_ts = (datetime.now(timezone.utc) - timedelta(hours=49)).isoformat()
+        db.meta_set("instagram_last_cookie_refresh", old_ts)
+        store.set("download_enabled", False, platform="instagram")
+        sim_calls.clear()
+        ok = cookies.maybe_refresh_instagram_cookies(cfg, db)
+        check(ok is False, "ig keepalive: disabled policy returns False")
+        check(len(sim_calls) == 0, "ig keepalive: disabled policy skips simulate_human_browsing")
+        check(
+            db.meta_get("instagram_last_cookie_refresh") == old_ts,
+            "ig keepalive: disabled policy preserves old timestamp",
+        )
+
+        # 4. Active again + >48h old timestamp: False, RuntimeError, True
+        store.set("download_enabled", True, platform="instagram")
+
+        sim_calls.clear()
+        sim_outcome[0] = False
+        ok = cookies.maybe_refresh_instagram_cookies(cfg, db)
+        check(ok is False, "ig keepalive: False outcome returns False")
+        check(len(sim_calls) == 1, "ig keepalive: False outcome invoked simulate_human_browsing")
+        check(
+            db.meta_get("instagram_last_cookie_refresh") == old_ts,
+            "ig keepalive: False outcome preserves old timestamp",
+        )
+
+        sim_calls.clear()
+        sim_outcome[0] = RuntimeError("boom")
+        ok = cookies.maybe_refresh_instagram_cookies(cfg, db)
+        check(ok is False, "ig keepalive: RuntimeError caught and returns False")
+        check(len(sim_calls) == 1, "ig keepalive: RuntimeError case invoked simulate_human_browsing")
+        check(
+            db.meta_get("instagram_last_cookie_refresh") == old_ts,
+            "ig keepalive: RuntimeError preserves old timestamp",
+        )
+
+        sim_calls.clear()
+        sim_outcome[0] = True
+        ok = cookies.maybe_refresh_instagram_cookies(cfg, db)
+        check(ok is True, "ig keepalive: True outcome returns True")
+        check(len(sim_calls) == 1, "ig keepalive: True outcome invoked simulate_human_browsing")
+        new_ts = db.meta_get("instagram_last_cookie_refresh")
+        check(
+            bool(new_ts) and new_ts != old_ts,
+            "ig keepalive: True outcome updates timestamp",
+        )
+
+        # 5. cmd_loop integration
+        events: list[tuple] = []
+        run_outcomes: list[object] = [0, KeyboardInterrupt()]
+
+        def fake_refresh(c, d):
+            events.append(("refresh", c, d))
+            return False
+
+        def fake_cmd_run(a, c, d, **kw):
+            events.append(("run", a.platform))
+            outcome = run_outcomes.pop(0)
+            if isinstance(outcome, BaseException):
+                raise outcome
+            return outcome
+
+        cfg.instagram.stories_interval = 0
+        cookies.maybe_refresh_instagram_cookies = fake_refresh
+        cli.cmd_run = fake_cmd_run
+        time.sleep = lambda *a, **k: None
+        loop_state.write_running = lambda *a, **k: None
+        loop_state.write_sleeping = lambda *a, **k: None
+        loop_state.scan_done = lambda *a, **k: None
+        loop_state.clear = lambda *a, **k: None
+
+        loop_args = types.SimpleNamespace(
+            min_sleep=1,
+            max_sleep=1,
+            max_fails=1,
+            platform=None,
+            user=None,
+            ingest_interval=0,
+        )
+        rc = cli.cmd_loop(loop_args, cfg, db)
+        check(rc == 0, "ig keepalive: cmd_loop exits cleanly with rc=0")
+        check(
+            len(events) >= 2 and events[0] == ("refresh", cfg, db) and events[1][0] == "run",
+            f"ig keepalive: cmd_loop calls maybe_refresh_instagram_cookies(cfg, db) before cmd_run, got {events!r}",
+        )
+    finally:
+        browser_cookies.simulate_human_browsing = orig_simulate
+        cookies.maybe_refresh_instagram_cookies = orig_refresh
+        cli.cmd_run = orig_cmd_run
+        time.sleep = orig_sleep
+        loop_state.write_running = orig_write_running
+        loop_state.write_sleeping = orig_write_sleeping
+        loop_state.scan_done = orig_scan_done
+        loop_state.clear = orig_clear
+        db.close()
+
+
 def _unexpected_prompt(prompt: str = "") -> str:
     raise AssertionError(f"FAILED: unexpected confirmation prompt {prompt!r}")
 
@@ -630,6 +863,8 @@ def main() -> int:
         scenario_cmd_loop()
         scenario_cmd_config()
         scenario_cmd_migrate()
+        scenario_cmd_cookies_seed()
+        scenario_ig_keepalive()
     finally:
         builtins.input = orig_input
     print(f"\nALL PASS ({_checks} checks)")

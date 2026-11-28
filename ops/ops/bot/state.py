@@ -23,6 +23,7 @@ class BotState:
         self._offset_path = self._root / "offset.json"
         self._reports_path = self._root / "reports.json"
         self._sent_path = self._root / "sent.json"
+        self._daily_report_path = self._root / "daily_report.json"
         self._lock = threading.Lock()
 
     def get_offset(self) -> int:
@@ -150,3 +151,19 @@ class BotState:
                     self._sent_path,
                     {"sent": [[c, m, t] for c, m, t in remaining]},
                 )
+
+    def get_daily_report_date(self) -> str | None:
+        with self._lock:
+            try:
+                data = json.loads(self._daily_report_path.read_text("utf-8"))
+                if isinstance(data, dict):
+                    val = data.get("last_date")
+                    if isinstance(val, str) and val:
+                        return val
+                return None
+            except (OSError, ValueError, TypeError, KeyError, AttributeError):
+                return None
+
+    def set_daily_report_date(self, day: str) -> None:
+        with self._lock:
+            write_atomic(self._daily_report_path, {"last_date": str(day)})

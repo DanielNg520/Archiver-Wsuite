@@ -52,6 +52,7 @@ _PHASE1_COMMANDS: frozenset[str] = frozenset({
     "re-add",
     "remove",
     "list",
+    "daily",
 })
 
 _CMD_RE = re.compile(
@@ -281,6 +282,7 @@ def bot_commands() -> list[tuple[str, str]]:
         ("re_add", "Add account to recorder"),
         ("remove", "Remove account from monitoring"),
         ("list", "List monitored accounts"),
+        ("daily", "Daily archiver update summary"),
         ("health", "System health report"),
         ("qstatus", "Dispatcher queue status"),
         ("stats", "Archiver statistics"),

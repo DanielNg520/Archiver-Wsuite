@@ -338,10 +338,14 @@ class InstagramConfig:
     stories_interval:     float
     stories_user_gap_min: float
     stories_user_gap_max: float
+    download_mode:        str = "hybrid"
+    daily_min:            int = 2
+    daily_max:            int = 3
 
     _ALLOWED_INCLUDE = frozenset({
         "posts", "reels", "stories", "highlights", "tagged", "channel",
     })
+    _ALLOWED_DOWNLOAD_MODES = frozenset({"hybrid", "gallery-dl"})
 
     def __post_init__(self):
         for sub in (s.strip().lower() for s in self.include.split(",")):
@@ -350,14 +354,24 @@ class InstagramConfig:
                     f"INSTAGRAM_INCLUDE: unknown subcategory '{sub}'. "
                     f"Allowed: {sorted(self._ALLOWED_INCLUDE)}"
                 )
+        if self.download_mode not in self._ALLOWED_DOWNLOAD_MODES:
+            raise RuntimeError(
+                f"INSTAGRAM_DOWNLOAD_MODE: unknown mode '{self.download_mode}'. "
+                f"Allowed: {sorted(self._ALLOWED_DOWNLOAD_MODES)}"
+            )
 
     @classmethod
     def from_store(cls, store: PolicyStore, *, require_auth: bool = True) -> "InstagramConfig":
         # Instagram reads cookies lazily (via _opt), so there's nothing to
         # require at load; require_auth is accepted for a uniform call site.
-        stories_interval = _optf("INSTAGRAM_STORIES_INTERVAL", 10800.0)  # 3h; 0=off
+        stories_interval = _optf("INSTAGRAM_STORIES_INTERVAL", 0.0)  # 0=off
         include = _split_stories_from_include(
             _opt("INSTAGRAM_INCLUDE", "posts,reels"), stories_interval)
+        download_mode = (
+            _opt("INSTAGRAM_DOWNLOAD_MODE", "hybrid").strip().lower() or "hybrid"
+        )
+        daily_min = _opti("INSTAGRAM_DAILY_MIN", 2)
+        daily_max = _opti("INSTAGRAM_DAILY_MAX", 3)
         return cls(
             users               = store.list_users("instagram"),
             cookies_file        = _opt("INSTAGRAM_COOKIES_FILE", "./cookies/instagram.txt"),
@@ -369,6 +383,9 @@ class InstagramConfig:
             stories_interval     = stories_interval,
             stories_user_gap_min = _optf("INSTAGRAM_STORIES_USER_GAP_MIN", 20.0),
             stories_user_gap_max = _optf("INSTAGRAM_STORIES_USER_GAP_MAX", 60.0),
+            download_mode        = download_mode,
+            daily_min            = daily_min,
+            daily_max            = daily_max,
         )
 
 

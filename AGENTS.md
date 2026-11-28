@@ -7,6 +7,7 @@ Single agent doc for this repo. Read first. Traps: `CLAUDE.md`. Architecture: `R
 F26 [high · 1 · 2026-11-28] platforms.py:558,:1125: detector on logger `gallery_dl` misses `twitter`/`instagram` errors; X circuit and gone detection blind; fix in [lanes ADR](Per-platform-loop-lanes-adr.md) L1 (verified)
 F27 [low · 1 · 2026-11-28] media_prep.py `_unhide`: `os.replace` overwrites visible same-name file; hidden staged debris never reaped, blocks `prune_empty_dirs` (suspected)
 F28 [low · 1 · 2026-11-28] recorder/config.py `split_seconds`: re-warns every access on bad `split_minutes`; double-parsed; bool `true` becomes 1 minute (suspected)
+F29 [low · 1 · 2026-11-28] ops/bot/loop.py `_handle_command` daily: bare `/daily` uses wall-clock day, not injected `clock`; `_selftest_bot` 11-14 fixture fails (verified)
 
 ## Commands
 
@@ -106,6 +107,11 @@ F28 [low · 1 · 2026-11-28] recorder/config.py `split_seconds`: re-warns every 
 - Loop lanes, X fixes, quiet window and bot-detection protocol: decisions live in [Per-platform-loop-lanes-adr.md](Per-platform-loop-lanes-adr.md).
 - X priority re-injection every 4h only: live `.env` `ARCHIVER_PRIORITY_REINJECT_S=14400`, `ARCHIVER_PRIORITY_REINJECT_USERS=0`; code defaults unchanged (owner, 2026-11-28).
 
+- Browser pairing for Instagram keepalive: keep `chrome` as an option, use `firefox` (`INSTAGRAM_BROWSER=firefox`, Playwright Firefox) by default (owner, 2026-11-14).
+- Instagram keepalive pause behavior: run only when active (`download_enabled = true`); skip when `download_enabled = false` (owner, 2026-11-14).
+- Instagram hybrid Playwright + daily cycle: use Playwright Firefox hybrid downloader (`INSTAGRAM_DOWNLOAD_MODE=hybrid`) by default, turn `stories-sweeper` off (`INSTAGRAM_STORIES_INTERVAL=0`), and download 2–3 random unvisited users per local day (`instagram_daily_cycle` in `suite.db` `meta`) until all users finish one cycle before starting a new cycle (owner, 2026-11-14).
+- Daily archiver update via ARC bot: track per-user daily outcomes in `suite.db` `metadata` (`archiver_daily:<platform>`) and have `ops bot` send a daily summary at >= 21:00 local time (`ARC_BOT_DAILY_REPORT_HOUR`) plus `/daily`, listing updated users when `< 10` (owner, 2026-11-14).
+
 
 ## Index
 
@@ -115,14 +121,14 @@ F28 [low · 1 · 2026-11-28] recorder/config.py `split_seconds`: re-warns every 
 - `recorder/` TikTok live recorder: `state.py` loop, `capture.py` yt-dlp, `platforms/` URL resolve + browser fallback, `startup_sweep.py`.
 - `ops/` CLI: install/load/unload/restart/health/watch/update/logrotate/bot; `bot/` ARC Telegram bot (`catalog` command table, `actions` confirm/run, `loop`, `telegram`, `state`); `RUNBOOK.md`.
 - `tests/` `tests/test_seams.py` is the seams runner over `tests/seams/` (topic modules + `_harness.py`), plus the dispatcher stall-backoff test. `tools/` one-off migration/maintenance scripts.
-- Docs: `README.md`, `DESIGN.md`, `USER-GUIDE.md`, `AUTOMATION.md`, `ops/RUNBOOK.md`, per-package `README.md`, `CLAUDE.md`, `Per-platform-loop-lanes-adr.md`.
+- Docs: `README.md`, `DESIGN.md`, `USER-GUIDE.md`, `AUTOMATION.md`, `ops/RUNBOOK.md`, per-package `README.md`, `CLAUDE.md`, `Instagram-keep-alive-adr.md`, `Instagram-hybrid-playwright-adr.md`, `Daily-archiver-update-adr.md`, `Per-platform-loop-lanes-adr.md`.
 
 ## Carryover
 
-Last audit: 2026-11-28 wrap-up (audited through `db1da35`; 3 new findings).
-
 ### [Per-platform-loop-lanes-adr.md](Per-platform-loop-lanes-adr.md) — Proposed; phases L1-L5
 - **Next:** L1 (X detector logger, gone signals and strikes, gap skip) as the first TriAPI dispatch task; new session.
+
+Last audit: 2026-11-28 wrap-up (audited through `db1da35`; 3 new findings).
 
 - Audit 2026-10-14 (65ba6fb..HEAD): reconnect wedge and stall-header fixes verified; F11-F18 logged above; fast_upload "new file_id per retry" refuted as stated.
 - Telethon-internal auto-reconnect re-sends the pending ping, so only the manual `_force_reconnect` path needed the `_ping` reset (source read, Telethon 1.45).

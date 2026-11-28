@@ -289,7 +289,9 @@ def _cookies_file_health(path_str: str,
     found: set[str] = set()
     for line in text.splitlines():
         line = line.strip()
-        if not line or line.startswith("#"):
+        if line.startswith("#HttpOnly_"):
+            line = line[len("#HttpOnly_"):]
+        elif not line or line.startswith("#"):
             continue
         fields = line.split("\t")
         if len(fields) >= 6:
@@ -954,6 +956,8 @@ class InstagramPlatform(Platform):
         return _seed_gallery_dl_sqlite(self.archive_path(username), entries)
 
     def inter_user_delay(self) -> float:
+        if getattr(self.ig_cfg, "download_mode", "gallery-dl") == "hybrid":
+            return random.uniform(15.0, 45.0)
         p = self.ig_cfg.pacing
         return random.uniform(p.user_gap_min, p.user_gap_max)
 
@@ -985,15 +989,78 @@ class InstagramPlatform(Platform):
         return self._download_impl(username, db, include="stories",
                                    date_min_ts=None, label="stories")
 
+    def _record_notfound_outcome(self, not_found: bool, new: int) -> None:
+        if not_found and new == 0:
+            self._consec_notfound += 1
+            if self._consec_notfound >= self._SESSION_DEATH_THRESHOLD:
+                raise AuthError(
+                    f"Instagram session appears dead: "
+                    f"{self._consec_notfound} consecutive profiles reported "
+                    f"'could not be found' with zero media. The sessionid is "
+                    f"likely invalidated by a challenge/bot-flag (cookie "
+                    f"expiry is not the signal). Refresh cookies/instagram.txt "
+                    f"and clear any pending IG checkpoint before resuming."
+                )
+        elif new > 0:
+            self._consec_notfound = 0
+
+    def _download_hybrid(self, username: str, db: "ItemStore", user_dir: Path,
+                         before: set[Path], date_min_ts: int | None) -> int:
+        from core import now_iso
+        from .ig_playwright import (
+            IgAccountGoneError,
+            IgAuthError,
+            IgRateLimitError,
+            download_user_hybrid,
+        )
+
+        abort_after = (
+            min(self.ig_cfg.pacing.abort_after, 6)
+            if self.ig_cfg.pacing.abort_after > 0
+            else 6
+        )
+        try:
+            res = download_user_hybrid(
+                username=username,
+                user_dir=user_dir,
+                archive_path=self.archive_path(username),
+                cookies_file=self.ig_cfg.cookies_file,
+                browser=self.ig_cfg.browser,
+                include=self.ig_cfg.include,
+                date_min_ts=date_min_ts,
+                abort_after=abort_after,
+                required_cookies=self.AUTH_COOKIES,
+            )
+        except IgAuthError as e:
+            raise AuthError(str(e)) from e
+        except IgAccountGoneError as e:
+            raise AccountGoneError(str(e)) from e
+        except IgRateLimitError as e:
+            raise RuntimeError(str(e)) from e
+
+        if res.cookies_refreshed:
+            try:
+                db.meta_set("instagram_last_cookie_refresh", now_iso())
+            except Exception as e:
+                log.warning("  Failed to record IG cookie refresh timestamp: %s", e)
+
+        new = _register_new_files(self.name, username, user_dir, before, db)
+        self._record_notfound_outcome(res.not_found, new)
+        return new
+
     def _download_impl(self, username: str, db: "ItemStore", *,
                        include: str, date_min_ts: int | None,
                        label: str) -> int:
+        user_dir = self.download_root(username)
+        before   = _snapshot_media_files(user_dir)
+        if (label == "posts/reels"
+                and getattr(self.ig_cfg, "download_mode", "gallery-dl") == "hybrid"):
+            return self._download_hybrid(username, db, user_dir, before, date_min_ts)
+
         import gallery_dl.config
         import gallery_dl.job
         import gallery_dl.exception
 
-        user_dir = self.download_root(username)
-        before   = _snapshot_media_files(user_dir)
         pace     = self.ig_cfg.pacing
 
         # Per-subcategory filename — `{post_shortcode}_{num}` keeps carousel
@@ -1093,19 +1160,7 @@ class InstagramPlatform(Platform):
         # of silently spinning for days. A user that returns media clears the
         # counter — one or two genuinely-deleted accounts won't escalate.
         if label == "posts/reels":
-            if detector.not_found and new == 0:
-                self._consec_notfound += 1
-                if self._consec_notfound >= self._SESSION_DEATH_THRESHOLD:
-                    raise AuthError(
-                        f"Instagram session appears dead: "
-                        f"{self._consec_notfound} consecutive profiles reported "
-                        f"'could not be found' with zero media. The sessionid is "
-                        f"likely invalidated by a challenge/bot-flag (cookie "
-                        f"expiry is not the signal). Refresh cookies/instagram.txt "
-                        f"and clear any pending IG checkpoint before resuming."
-                    )
-            elif new > 0:
-                self._consec_notfound = 0
+            self._record_notfound_outcome(detector.not_found, new)
 
         return new
 

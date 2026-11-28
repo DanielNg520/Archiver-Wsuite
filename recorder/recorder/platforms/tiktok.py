@@ -318,5 +318,5 @@ def _parse_netscape_cookies(path: str) -> dict[str, str]:
     """Delegates to the shared HttpOnly-aware Netscape parser in
     tiktok_browser, which handles #HttpOnly_ prefixes, ~ expansion, and
     malformed lines; returns {name: value}."""
-    from .tiktok_browser import _netscape_to_playwright
-    return {c["name"]: c["value"] for c in _netscape_to_playwright(path)}
+    from core.browser_cookies import netscape_to_playwright
+    return {c["name"]: c["value"] for c in netscape_to_playwright(path)}

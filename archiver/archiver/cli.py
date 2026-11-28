@@ -21,6 +21,7 @@ Subcommands:
   health                 Run platform health checks (no downloads)
   cookies refresh        Manually refresh TikTok/Instagram cookies from Firefox
   cookies list           List available Firefox profiles
+  cookies seed           Seed TikTok/Instagram cookies interactively
   config list/add/remove User-list management (edits config.toml)
   policy                 Show or edit delete-after-upload policy
   dedup-policy           Show or edit dedup-after-download policy
@@ -334,6 +335,12 @@ def build_parser() -> argparse.ArgumentParser:
                         help="Which platform's cookies (default: tiktok)")
     ck_ref.add_argument("--profile", metavar="NAME",
                         help="Override FIREFOX_PROFILE for this run")
+    ck_seed = ck_sub.add_parser("seed", help="Seed cookies interactively")
+    ck_seed.add_argument("--platform", choices=["instagram", "tiktok"],
+                         default="instagram",
+                         help="Which platform's cookies (default: instagram)")
+    ck_seed.add_argument("--timeout", type=float, default=300.0, metavar="SEC",
+                         help="Login timeout in seconds (default: 300)")
 
     # ── config ───
     s_cfg = sub.add_parser("config", help="View and edit user lists (config.toml)")
@@ -1731,6 +1738,36 @@ def cmd_cookies(args, config: Config, db: ItemStore) -> int:
         log.info("Refreshed %d cookie(s) → %s", n, cfg_block.cookies_file)
         return 0
 
+    if args.ck_cmd == "seed":
+        from . import cookies
+        from core.browser_cookies import seed_cookies_interactive
+
+        if args.platform == "instagram":
+            if not config.instagram:
+                log.error("Instagram is not configured")
+                return 2
+            cfg_block = config.instagram
+            login_url = "https://www.instagram.com/accounts/login/"
+            required = {"sessionid", "ds_user_id"}
+        else:
+            if not config.tiktok:
+                log.error("TikTok is not configured")
+                return 2
+            from .platforms import TikTokPlatform
+            cfg_block = config.tiktok
+            login_url = "https://www.tiktok.com/login"
+            required = TikTokPlatform.AUTH_COOKIES
+
+        saved = seed_cookies_interactive(
+            cfg_block.cookies_file,
+            login_url,
+            required,
+            browser=cfg_block.browser,
+            timeout_s=args.timeout,
+        )
+        log.info("Saved %d cookie(s) → %s", saved, cfg_block.cookies_file)
+        return 0
+
     return 1
 
 
@@ -2060,6 +2097,9 @@ def cmd_loop(args, config: Config, db: ItemStore) -> int:
             loop_state.write_running(run_n)
 
             try:
+                if not args.platform or args.platform == "instagram":
+                    from . import cookies
+                    cookies.maybe_refresh_instagram_cookies(config, db)
                 rc = cmd_run(args, config, db, ingest_lock=ingest_lock, phase_cb=(
                     lambda p, u, _n=run_n:
                         loop_state.write_running(_n, platform=p, user=u)),

@@ -19,11 +19,14 @@ import sys
 import tempfile
 import urllib.error
 import urllib.request
+from datetime import datetime
 from pathlib import Path
 from typing import Any
 
 import core.heartbeat
+from core.daily_report import record_user_scan
 from core.env import read_env_file
+from core.store import ItemStore
 from core.platform import service
 from ops.bot import commands, loop
 from ops.bot.state import BotState
@@ -768,6 +771,368 @@ def test_usage_hint() -> None:
         )
 
 
+def test_daily_command_and_state() -> None:
+    ok(
+        commands.parse_command("/daily") == ("daily", None),
+        "parse_command: /daily -> ('daily', None)",
+    )
+    ok(
+        commands.parse_command("/daily@MyBot 2026-11-14")
+        == ("daily", "2026-11-14"),
+        "parse_command: /daily@MyBot 2026-11-14",
+    )
+    ok(
+        commands.parse_command("/daily bad-date") is None,
+        "parse_command: /daily bad-date -> None",
+    )
+    ok(
+        commands.parse_command("/daily 2026-02-31") is None,
+        "parse_command: /daily 2026-02-31 -> None",
+    )
+    ok(
+        commands.usage_hint("/daily bad") == "Usage: /daily [YYYY-MM-DD]",
+        "usage_hint: /daily bad",
+    )
+    ok(
+        commands.usage_hint("/daily") is None,
+        "usage_hint: /daily -> None",
+    )
+
+    with tempfile.TemporaryDirectory() as td:
+        root = Path(td)
+        s = BotState(root)
+        ok(
+            s.get_daily_report_date() is None,
+            "BotState: get_daily_report_date defaults None",
+        )
+        s.set_daily_report_date("2026-11-14")
+        ok(
+            s.get_daily_report_date() == "2026-11-14",
+            "BotState: get_daily_report_date returns set day",
+        )
+        s2 = BotState(root)
+        ok(
+            s2.get_daily_report_date() == "2026-11-14",
+            "BotState: daily_report_date survives new BotState instance",
+        )
+
+
+def test_loop_daily_report() -> None:
+    class FakeBotAPI:
+        def __init__(
+            self,
+            batches: list[list[dict[str, Any]]] | None = None,
+            fail_counts: dict[int, int] | None = None,
+        ) -> None:
+            self.batches = list(batches or [])
+            self.fail_counts = dict(fail_counts or {})
+            self.attempts: dict[int, int] = {}
+            self.sent: list[tuple[int, str]] = []
+            self.sent_ids: list[tuple[int, int]] = []
+            self.next_id = 300
+
+        def get_updates(
+            self, offset: int, timeout: int = 30
+        ) -> list[dict[str, Any]]:
+            if self.batches:
+                return self.batches.pop(0)
+            return []
+
+        def set_my_commands(self, commands: Any) -> None:
+            return None
+
+        def send_message(self, chat_id: int, text: str) -> int:
+            self.attempts[chat_id] = self.attempts.get(chat_id, 0) + 1
+            rem = self.fail_counts.get(chat_id, 0)
+            if rem > 0:
+                self.fail_counts[chat_id] = rem - 1
+                raise TelegramError(f"transient failure for {chat_id}")
+            self.next_id += 1
+            self.sent.append((chat_id, text))
+            self.sent_ids.append((chat_id, self.next_id))
+            return self.next_id
+
+    def _run_passes(
+        api: FakeBotAPI,
+        state: BotState,
+        allowed: frozenset[int],
+        lock_path: Path,
+        bins: dict[str, str],
+        cfg_dir: Path,
+        db_path: Path,
+        ts: float,
+        n_passes: int = 1,
+    ) -> None:
+        passes = 0
+
+        def should_stop() -> bool:
+            nonlocal passes
+            if passes >= n_passes:
+                return True
+            passes += 1
+            return False
+
+        loop.run(
+            api,  # type: ignore
+            state,
+            allowed=allowed,
+            lock_path=lock_path,
+            bins=bins,
+            config_dir=cfg_dir,
+            db_path=db_path,
+            daily_report_hour=21,
+            poll_interval_s=0,
+            clock=lambda: ts,
+            should_stop=should_stop,
+        )
+
+    today_key = "2026-11-14"
+    t_2030 = datetime(2026, 11, 14, 20, 30, 0).astimezone().timestamp()
+    t_2115 = datetime(2026, 11, 14, 21, 15, 0).astimezone().timestamp()
+    t_2200 = datetime(2026, 11, 14, 22, 0, 0).astimezone().timestamp()
+
+    with tempfile.TemporaryDirectory() as td:
+        root = Path(td)
+        cfg_dir = root / "cfg"
+        cfg_dir.mkdir(parents=True, exist_ok=True)
+        (cfg_dir / "config.toml").write_text(
+            '[platform.x]\nusers = ["alice", "bob", "carol"]\n',
+            encoding="utf-8",
+        )
+        (cfg_dir / ".env").write_text("ENABLED_PLATFORMS=x\n", encoding="utf-8")
+
+        db_path = root / "suite.db"
+        with ItemStore.open(str(db_path)) as db:
+            record_user_scan(db, "x", "alice", "ok", day=today_key)
+            record_user_scan(db, "x", "bob", "ok", day=today_key)
+            record_user_scan(
+                db, "x", "carol", "error", reason="timeout", day=today_key
+            )
+
+        lock_path = root / "tiktok.lock"
+        bins = {"recorder": "/bin/echo", "archiver": "/bin/echo"}
+        allowed = frozenset([111, 222])
+
+        state = BotState(root / "state")
+        up_daily = {
+            "update_id": 1,
+            "message": {
+                "message_id": 10,
+                "from": {"id": 111},
+                "chat": {"id": 111},
+                "text": "/daily",
+                "date": int(t_2030),
+            },
+        }
+        api_before = FakeBotAPI([[up_daily]])
+        _run_passes(
+            api_before,
+            state,
+            allowed,
+            lock_path,
+            bins,
+            cfg_dir,
+            db_path,
+            t_2030,
+        )
+        ok(
+            len(api_before.sent) == 1 and api_before.sent[0][0] == 111,
+            "daily loop: /daily before 21:00 replies only to requester",
+        )
+        reply_text = api_before.sent[0][1]
+        ok(
+            f"Archiver update ({today_key})" in reply_text
+            and "X: 2/3 users updated" in reply_text
+            and "updated: @alice, @bob" in reply_text
+            and "1 user failed to update: @carol" in reply_text,
+            "daily loop: /daily reply contains expected summary lines",
+        )
+        ok(
+            state.get_daily_report_date() is None,
+            "daily loop: automatic broadcast did not fire at 20:30",
+        )
+
+        state.set_report(111, 888)
+        api_2115 = FakeBotAPI()
+        _run_passes(
+            api_2115,
+            state,
+            allowed,
+            lock_path,
+            bins,
+            cfg_dir,
+            db_path,
+            t_2115,
+        )
+        ok(
+            {chat for chat, _ in api_2115.sent} == {111, 222}
+            and len(api_2115.sent) == 2,
+            "daily loop: 21:15 broadcast sent to all allowed chats",
+        )
+        ok(
+            all(
+                f"Archiver update ({today_key})" in txt
+                and "X: 2/3 users updated" in txt
+                for _, txt in api_2115.sent
+            ),
+            "daily loop: 21:15 broadcast carries daily report text",
+        )
+        tracked = {(c, m) for c, m, _ in state.due(t_2115, 0.0)}
+        ok(
+            len(api_2115.sent_ids) == 2
+            and set(api_2115.sent_ids).issubset(tracked),
+            "daily loop: 21:15 broadcast messages tracked in state",
+        )
+        ok(
+            state.get_report(111) == 888,
+            "daily loop: daily broadcast does not overwrite state.get_report",
+        )
+        ok(
+            state.get_daily_report_date() == today_key,
+            "daily loop: daily_report_date set to today_key",
+        )
+
+        api_2200 = FakeBotAPI()
+        _run_passes(
+            api_2200,
+            state,
+            allowed,
+            lock_path,
+            bins,
+            cfg_dir,
+            db_path,
+            t_2200,
+        )
+        ok(
+            api_2200.sent == [],
+            "daily loop: 22:00 same day does not double-send",
+        )
+
+        state_retry = BotState(root / "state_retry")
+        api_retry = FakeBotAPI(fail_counts={222: 2})
+        _run_passes(
+            api_retry,
+            state_retry,
+            allowed,
+            lock_path,
+            bins,
+            cfg_dir,
+            db_path,
+            t_2115,
+            n_passes=loop.BROADCAST_TRIES,
+        )
+        ok(
+            api_retry.attempts.get(111) == 1
+            and api_retry.attempts.get(222) == 3,
+            "daily loop: transient failure retried only failed chat across passes",
+        )
+        ok(
+            {chat for chat, _ in api_retry.sent} == {111, 222}
+            and len(api_retry.sent) == 2,
+            "daily loop: both chats eventually received daily report",
+        )
+        ok(
+            state_retry.get_daily_report_date() == today_key,
+            "daily loop: daily_report_date set after retry succeeds",
+        )
+
+        state_giveup = BotState(root / "state_giveup")
+        api_giveup = FakeBotAPI(fail_counts={222: 99})
+        _run_passes(
+            api_giveup,
+            state_giveup,
+            allowed,
+            lock_path,
+            bins,
+            cfg_dir,
+            db_path,
+            t_2115,
+            n_passes=loop.BROADCAST_TRIES + 2,
+        )
+        ok(
+            api_giveup.attempts.get(111) == 1
+            and api_giveup.attempts.get(222) == loop.BROADCAST_TRIES,
+            "daily loop: persistent failure stops after BROADCAST_TRIES",
+        )
+
+
+def test_send_daily_report_once() -> None:
+    from ops import cli as ops_cli
+
+    class FakeBotAPI:
+        def __init__(self) -> None:
+            self.sent: list[tuple[int, str]] = []
+            self.next_id = 400
+
+        def send_message(self, chat_id: int, text: str) -> int:
+            if chat_id == 202:
+                raise TelegramError("send failed for 202")
+            self.next_id += 1
+            self.sent.append((chat_id, text))
+            return self.next_id
+
+    ts = 1794715200.0
+    day = "2026-11-14"
+
+    with tempfile.TemporaryDirectory() as td:
+        root = Path(td)
+        cfg_dir = root / "cfg"
+        cfg_dir.mkdir(parents=True, exist_ok=True)
+        (cfg_dir / "config.toml").write_text(
+            '[platform.x]\nusers = ["alice", "bob"]\n',
+            encoding="utf-8",
+        )
+        (cfg_dir / ".env").write_text("ENABLED_PLATFORMS=x\n", encoding="utf-8")
+
+        db_path = root / "suite.db"
+        with ItemStore.open(str(db_path)) as db:
+            record_user_scan(db, "x", "alice", "ok", day=day)
+
+        state = BotState(root / "state")
+        api = FakeBotAPI()
+        text, failed = loop.send_daily_report_once(
+            api,  # type: ignore
+            state,
+            allowed=frozenset({101, 202}),
+            config_dir=cfg_dir,
+            db_path=db_path,
+            day=day,
+            clock=lambda: ts,
+        )
+
+        ok(
+            failed == frozenset({202}),
+            "send_daily_report_once: failed contains 202",
+        )
+        ok(
+            len(api.sent) == 1
+            and api.sent[0][0] == 101
+            and api.sent[0][1] == text
+            and "x" in api.sent[0][1].lower()
+            and "alice" in api.sent[0][1],
+            "send_daily_report_once: 101 received summary for x/alice",
+        )
+        due_entries = state.due(
+            ts + loop.DELETE_AFTER_S + 1, loop.DELETE_AFTER_S
+        )
+        ok(
+            any(c == 101 and m == 401 for c, m, _ in due_entries),
+            "send_daily_report_once: 101 message tracked for deletion",
+        )
+        ok(
+            state.get_daily_report_date() is None,
+            "send_daily_report_once: daily_report_date remains None",
+        )
+
+    parsed = ops_cli._build_parser().parse_args(
+        ["bot", "--send-daily", "--day", "2026-11-14"]
+    )
+    ok(
+        parsed.send_daily is True and parsed.day == "2026-11-14",
+        "ops cli: bot --send-daily --day parses flags",
+    )
+
+
 def main() -> int:
     print("ops.bot selftest")
     test_parse_command()
@@ -782,6 +1147,9 @@ def main() -> int:
     test_broadcast_retry()
     test_loop_broadcast_retry_nonblocking()
     test_usage_hint()
+    test_daily_command_and_state()
+    test_loop_daily_report()
+    test_send_daily_report_once()
     print(f"\nALL PASS ({_checks} checks)")
     return 0
 

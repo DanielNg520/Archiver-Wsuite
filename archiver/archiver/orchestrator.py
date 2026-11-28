@@ -36,6 +36,14 @@ import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
+from core.daily_cycle import (
+    IG_DAILY_CYCLE_META_KEY,
+    cycle_summary,
+    local_day_key,
+    mark_user_done,
+    plan_daily_users,
+)
+from core.daily_report import record_platform_error, record_user_scan
 from core.scan_order import due_for_reinjection, auto_priority
 
 from .config import Config
@@ -134,6 +142,41 @@ def _local_platform_names(config: Config) -> list[str]:
                  "(no download, reconcile+upload): %s",
                  len(discovered), ", ".join(discovered))
     return explicit + discovered
+
+
+def _record_daily_user(
+    db: ItemStore,
+    platform_name: str,
+    username: str,
+    res: dict,
+) -> None:
+    if not hasattr(db, "_immediate"):
+        return
+    try:
+        record_user_scan(
+            db,
+            platform_name,
+            username,
+            status=str(res.get("status", "error")),
+            reason=str(res.get("reason", "")),
+        )
+    except Exception as e:
+        log.warning("[%s/%s] daily report user record failed: %s",
+                    platform_name, username, e)
+
+
+def _record_daily_platform_error(
+    db: ItemStore,
+    platform_name: str,
+    reason: str,
+) -> None:
+    if not hasattr(db, "_immediate"):
+        return
+    try:
+        record_platform_error(db, platform_name, reason)
+    except Exception as e:
+        log.warning("[%s] daily report platform error failed: %s",
+                    platform_name, e)
 
 
 # ── Orchestrator ──────────────────────────────────────────────────────────────
@@ -618,6 +661,8 @@ class Archiver:
             if isinstance(outcome, BaseException):
                 log.error("[%s] platform loop crashed: %s", p.name, outcome,
                           exc_info=outcome)
+                _record_daily_platform_error(
+                    getattr(self, "db", None), p.name, str(outcome))
 
     def _priority_users(self, platform: str, roster, db) -> set[str]:
         """The priority set for this platform's `roster` — computed PER PLATFORM,
@@ -709,6 +754,9 @@ class Archiver:
                     self._tripped.add(platform.name)
                     log.error("Skipping platform %s — health check failed",
                               platform.name)
+                    _record_daily_platform_error(
+                        db, platform.name, "health check failed",
+                    )
                     return
 
                 users = platform.users
@@ -722,31 +770,63 @@ class Archiver:
                                     user_filter, platform.name)
                         return
 
-                # Staleness-first walk order: whoever was scanned longest ago
-                # (or never) goes first, so a cycle — or a restart mid-cycle —
-                # naturally favors the users a previous cycle didn't reach,
-                # instead of always re-scanning the alphabetical head and
-                # starving the tail. Bounded jitter also breaks the fixed-sweep
-                # bot tell. A single-user filtered run has nothing to order.
-                if not user_filter and len(users) > 1:
-                    ordered = db.scan_order(
-                        platform.name, users,
-                        jitter_seconds=self.config.scan_jitter_s)
-                else:
-                    ordered = tuple(users)
-
-                # PRIORITY users: lead the walk AND get re-injected partway
-                # through a long roster pass so regular posters stay fresh.
-                # Manual PriorityPolicy marks (always kept) plus, opt-in, smart
-                # auto-detected regular posters filling the remaining slots up to
-                # priority_cap. A filtered run ignores priority (it's one user).
-                # `rest` keeps the staleness order for everyone else.
+                ig_daily_today: str | None = None
                 prio_set: set[str] = set()
-                if not user_filter:
-                    prio_set = self._priority_users(platform.name, ordered, db)
-                    if prio_set:
-                        log.debug("[%s] priority users: %s", platform.name,
-                                  ", ".join(sorted(prio_set)))
+                ig_cfg = getattr(self.config, "instagram", None)
+                if (
+                    platform.name == "instagram"
+                    and not user_filter
+                    and ig_cfg is not None
+                    and getattr(ig_cfg, "daily_max", 0) > 0
+                ):
+                    ig_daily_today = local_day_key()
+                    raw_cycle = db.meta_get(IG_DAILY_CYCLE_META_KEY)
+                    due_today, updated_cycle = plan_daily_users(
+                        users,
+                        raw_cycle,
+                        today=ig_daily_today,
+                        min_daily=getattr(ig_cfg, "daily_min", 2),
+                        max_daily=getattr(ig_cfg, "daily_max", 3),
+                    )
+                    if updated_cycle != raw_cycle:
+                        db.meta_set(IG_DAILY_CYCLE_META_KEY, updated_cycle)
+                    if not due_today:
+                        log.info(
+                            "[instagram] daily quota complete (%s) — skipping download pass",
+                            cycle_summary(updated_cycle, len(users)),
+                        )
+                        return
+                    log.info(
+                        "[instagram] daily selection (%s): %s",
+                        cycle_summary(updated_cycle, len(users)),
+                        ", ".join(f"@{u}" for u in due_today),
+                    )
+                    ordered = due_today
+                else:
+                    # Staleness-first walk order: whoever was scanned longest ago
+                    # (or never) goes first, so a cycle — or a restart mid-cycle —
+                    # naturally favors the users a previous cycle didn't reach,
+                    # instead of always re-scanning the alphabetical head and
+                    # starving the tail. Bounded jitter also breaks the fixed-sweep
+                    # bot tell. A single-user filtered run has nothing to order.
+                    if not user_filter and len(users) > 1:
+                        ordered = db.scan_order(
+                            platform.name, users,
+                            jitter_seconds=self.config.scan_jitter_s)
+                    else:
+                        ordered = tuple(users)
+
+                    # PRIORITY users: lead the walk AND get re-injected partway
+                    # through a long roster pass so regular posters stay fresh.
+                    # Manual PriorityPolicy marks (always kept) plus, opt-in, smart
+                    # auto-detected regular posters filling the remaining slots up to
+                    # priority_cap. A filtered run ignores priority (it's one user).
+                    # `rest` keeps the staleness order for everyone else.
+                    if not user_filter:
+                        prio_set = self._priority_users(platform.name, ordered, db)
+                        if prio_set:
+                            log.debug("[%s] priority users: %s", platform.name,
+                                      ", ".join(sorted(prio_set)))
                 rest = [u for u in ordered if u not in prio_set]
 
                 # Single scan of one user: the inter-user gap (skipped only
@@ -769,6 +849,10 @@ class Archiver:
                         results[f"{platform.name}/{username}"] = {
                             "status": "skipped", "reason": "circuit-tripped",
                         }
+                        _record_daily_user(
+                            db, platform.name, username,
+                            results[f"{platform.name}/{username}"],
+                        )
                         return
                     key = f"{platform.name}/{username}"
                     if on_user is not None:
@@ -780,10 +864,26 @@ class Archiver:
                         results[key] = await self._archive_user(
                             platform, username, run_time, db,
                         )
+                        if (
+                            ig_daily_today is not None
+                            and results[key].get("status") in ("ok", "banned")
+                        ):
+                            raw_now = db.meta_get(IG_DAILY_CYCLE_META_KEY)
+                            next_cycle = mark_user_done(
+                                raw_now, username, today=ig_daily_today,
+                            )
+                            if next_cycle != raw_now:
+                                db.meta_set(IG_DAILY_CYCLE_META_KEY, next_cycle)
+                        _record_daily_user(
+                            db, platform.name, username, results[key],
+                        )
                     except Exception as e:
                         log.error("[%s] uncaught error: %s",
                                   key, e, exc_info=True)
                         results[key] = {"status": "error", "reason": str(e)}
+                        _record_daily_user(
+                            db, platform.name, username, results[key],
+                        )
 
                 def _priority_pass() -> list[str]:
                     # Fresh random order every pass — no fixed priority sweep.

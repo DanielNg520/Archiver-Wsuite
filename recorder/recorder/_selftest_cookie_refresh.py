@@ -28,7 +28,7 @@ _repo = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(_repo / "core"))
 sys.path.insert(0, str(_repo / "recorder"))
 
-from core import ItemStore                                     # noqa: E402
+from core import ItemStore, browser_cookies                    # noqa: E402
 from recorder import cookie_refresh                            # noqa: E402
 from recorder.config import RecorderConfig                     # noqa: E402
 from recorder.platforms.tiktok import _parse_netscape_cookies  # noqa: E402
@@ -252,12 +252,12 @@ def test_atomic_write_failure_keeps_original(tmp: Path) -> None:
     tmp.mkdir(parents=True)
     path = tmp / "cookies.txt"
     path.write_text("ORIGINAL\n")
-    real_replace = cookie_refresh.os.replace
+    real_replace = browser_cookies.os.replace
 
     def boom(src: str, dst: str) -> None:
         raise OSError("boom")
 
-    cookie_refresh.os.replace = boom
+    browser_cookies.os.replace = boom
     try:
         try:
             cookie_refresh._write_atomic(path, "NEW\n")
@@ -265,7 +265,7 @@ def test_atomic_write_failure_keeps_original(tmp: Path) -> None:
         except OSError:
             check(True, "_write_atomic raised OSError on replace failure")
     finally:
-        cookie_refresh.os.replace = real_replace
+        browser_cookies.os.replace = real_replace
     check(path.read_text() == "ORIGINAL\n",
           "original file preserved after replace failure")
     check(list(tmp.glob("*.tmp")) == [],

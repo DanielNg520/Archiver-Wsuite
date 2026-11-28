@@ -418,7 +418,7 @@ def cmd_update(args: argparse.Namespace) -> int:
     return cmd_watch(argparse.Namespace(interval=args.interval))
 
 
-def cmd_bot(_args: argparse.Namespace) -> int:
+def cmd_bot(args: argparse.Namespace) -> int:
     """Run the Telegram control bot."""
     import logging
 
@@ -458,6 +458,38 @@ def cmd_bot(_args: argparse.Namespace) -> int:
               file=sys.stderr)
         return 2
 
+    if getattr(args, "send_daily", False):
+        try:
+            _, failed = _bot_loop.send_daily_report_once(
+                BotAPI(token),
+                BotState(cfg_dir / "bot"),
+                allowed=frozenset(ids),
+                config_dir=cfg_dir,
+                db_path=_health.SUITE_DB,
+                day=getattr(args, "day", None),
+            )
+        except ValueError as exc:
+            print(f"ops bot: {exc}", file=sys.stderr)
+            return 2
+        sent = len(ids) - len(failed)
+        print(f"ops bot: sent daily report ({sent}/{len(ids)} chat(s) ok)")
+        return 0 if not failed else 1
+
+    raw_hour = env_vars.get("ARC_BOT_DAILY_REPORT_HOUR", "").strip()
+    if raw_hour:
+        try:
+            daily_hour = int(raw_hour)
+        except ValueError:
+            daily_hour = -1
+        if not 0 <= daily_hour <= 23:
+            print(
+                "ops bot: ARC_BOT_DAILY_REPORT_HOUR must be 0..23",
+                file=sys.stderr,
+            )
+            return 2
+    else:
+        daily_hour = _bot_loop.DEFAULT_DAILY_REPORT_HOUR
+
     rec_bin = _resolve_bin("recorder")
     if rec_bin is None:
         print("ops bot: recorder CLI not found", file=sys.stderr)
@@ -496,6 +528,9 @@ def cmd_bot(_args: argparse.Namespace) -> int:
                 "ops": ops_bin,
             },
             detached_log=LOG_DIR / "bot-detached.log",
+            config_dir=cfg_dir,
+            db_path=_health.SUITE_DB,
+            daily_report_hour=daily_hour,
         )
     except KeyboardInterrupt:
         return 0
@@ -556,9 +591,21 @@ def _build_parser() -> argparse.ArgumentParser:
                     help="rotate logs larger than this many MiB")
     lr.add_argument("--keep", type=int, default=DEFAULT_KEEP,
                     help="compressed generations to keep per log")
-    sub.add_parser(
+    bt = sub.add_parser(
         "bot",
         help="run the Telegram control bot (service: com.duy.bot)",
+    )
+    bt.add_argument(
+        "--send-daily",
+        action="store_true",
+        dest="send_daily",
+        help="send today's archiver summary to Telegram once and exit",
+    )
+    bt.add_argument(
+        "--day",
+        default=None,
+        metavar="YYYY-MM-DD",
+        help="local date override for --send-daily (default: today)",
     )
     return p
 

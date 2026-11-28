@@ -208,3 +208,42 @@ def refresh_for_domain(
     _write_netscape(cookies, Path(output_path))
     log.info("cookies: exported %d → %s", len(cookies), output_path)
     return len(cookies)
+
+
+def maybe_refresh_instagram_cookies(config, db) -> bool:
+    if not config.instagram:
+        return False
+
+    if getattr(config, "policy_store", None) is not None:
+        from core import DownloadPolicy
+        if not DownloadPolicy(config.policy_store).enabled_for("instagram"):
+            log.debug("cookies: instagram disabled by policy, skipping keepalive")
+            return False
+
+    if getattr(config.instagram, "download_mode", "hybrid") == "hybrid":
+        log.debug("cookies: instagram hybrid mode refreshes cookies in-session, skipping keepalive")
+        return False
+
+    from core import now_iso
+    from core.browser_cookies import should_refresh_cookies, simulate_human_browsing
+
+    if not should_refresh_cookies(db.meta_get("instagram_last_cookie_refresh")):
+        return False
+
+    try:
+        ok = simulate_human_browsing(
+            config.instagram.cookies_file,
+            "https://www.instagram.com/",
+            browser=config.instagram.browser,
+            required_cookies={"sessionid", "csrftoken", "ds_user_id"},
+            blocked_url_parts=("/accounts/login/", "/challenge/"),
+        )
+    except Exception as e:
+        log.warning("cookies: instagram keepalive failed: %s", e)
+        return False
+
+    if not ok:
+        return False
+
+    db.meta_set("instagram_last_cookie_refresh", now_iso())
+    return True

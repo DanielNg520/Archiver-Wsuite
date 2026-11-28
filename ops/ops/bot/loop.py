@@ -9,10 +9,12 @@ import threading
 import time
 import typing
 from collections.abc import Callable
+from datetime import datetime
 from pathlib import Path
 from typing import Any
 
 import core.heartbeat
+from core.daily_report import format_daily_report, load_daily_summary
 from . import actions, catalog, commands
 from .actions import send_and_track as _send_and_track
 from .telegram import BotAPI, TelegramError
@@ -20,6 +22,7 @@ from .telegram import BotAPI, TelegramError
 DELETE_AFTER_S = 24 * 3600
 # Retried once per loop pass so a Telegram outage never blocks polling.
 BROADCAST_TRIES = 5
+DEFAULT_DAILY_REPORT_HOUR = 21
 
 log = logging.getLogger(__name__)
 
@@ -74,6 +77,18 @@ def _send_with_retry(
     return None
 
 
+def _daily_report_text(
+    config_dir: Path | None,
+    db_path: Path | None,
+    *,
+    day: str | None = None,
+) -> str:
+    if config_dir is None or db_path is None:
+        return "Daily report is not configured."
+    summaries = load_daily_summary(db_path, config_dir, day=day)
+    return format_daily_report(summaries, day=day)[:4000]
+
+
 def _handle_command(
     api: Any,
     state: Any,
@@ -83,6 +98,8 @@ def _handle_command(
     bins: dict[str, str],
     lock_path: Path,
     clock: Callable[[], float],
+    config_dir: Path | None = None,
+    db_path: Path | None = None,
 ) -> None:
     if cmd_name == "status":
         live_data = core.heartbeat.read_live(lock_path)
@@ -90,6 +107,11 @@ def _handle_command(
             reply = f"Recording: @{live_data['username']}"
         else:
             reply = "Not recording anyone."
+        _send_and_track(api, state, chat_id, reply, clock)
+        return
+
+    if cmd_name == "daily":
+        reply = _daily_report_text(config_dir, db_path, day=arg)
         _send_and_track(api, state, chat_id, reply, clock)
         return
 
@@ -173,6 +195,8 @@ def _process_updates(
     clock: Callable[[], float],
     pending: "actions.Pending | None" = None,
     detached_log: Path | None = None,
+    config_dir: Path | None = None,
+    db_path: Path | None = None,
 ) -> None:
     updates = api.get_updates(state.get_offset())
     for update in updates:
@@ -224,7 +248,16 @@ def _process_updates(
         state.track(chat_id, message_id, float(message["date"]))
         cmd_name, arg = parsed
         _handle_command(
-            api, state, chat_id, cmd_name, arg, bins, lock_path, clock
+            api,
+            state,
+            chat_id,
+            cmd_name,
+            arg,
+            bins,
+            lock_path,
+            clock,
+            config_dir=config_dir,
+            db_path=db_path,
         )
 
 
@@ -275,6 +308,43 @@ def _broadcast(
     return frozenset(failed)
 
 
+def _broadcast_daily_report(
+    api: Any,
+    state: Any,
+    chats: frozenset[int],
+    text: str,
+    clock: Callable[[], float],
+) -> frozenset[int]:
+    failed: set[int] = set()
+    for chat_id in sorted(chats):
+        try:
+            _send_and_track(api, state, chat_id, text, clock)
+        except TelegramError as err:
+            failed.add(chat_id)
+            log.warning(
+                "Daily report broadcast failed for chat %d: %s",
+                chat_id,
+                err,
+            )
+    return frozenset(failed)
+
+
+def send_daily_report_once(
+    api: Any,
+    state: Any,
+    *,
+    allowed: frozenset[int],
+    config_dir: Path | None,
+    db_path: Path | None,
+    day: str | None = None,
+    clock: Callable[[], float] = time.time,
+) -> tuple[str, frozenset[int]]:
+    """Build and broadcast the daily archiver report once without updating schedule state."""
+    text = _daily_report_text(config_dir, db_path, day=day)
+    failed = _broadcast_daily_report(api, state, allowed, text, clock)
+    return text, failed
+
+
 def _sweep_deletions(
     api: Any,
     state: Any,
@@ -300,11 +370,16 @@ def run(
     poll_interval_s: float = 15.0,
     clock: Callable[[], float] = time.time,
     should_stop: Callable[[], bool] = lambda: False,
+    config_dir: Path | None = None,
+    db_path: Path | None = None,
+    daily_report_hour: int = DEFAULT_DAILY_REPORT_HOUR,
 ) -> None:
     prev_user: str | None = None
     last_sweep: float | None = None
     pending_notice: tuple[str | None, str | None, frozenset[int]] | None = None
     pending_tries = 0
+    pending_daily: tuple[str, frozenset[int]] | None = None
+    pending_daily_tries = 0
 
     pending = actions.Pending()
     try:
@@ -323,6 +398,8 @@ def run(
                 clock,
                 pending=pending,
                 detached_log=detached_log,
+                config_dir=config_dir,
+                db_path=db_path,
             )
             actions.expire(api, pending, clock())
 
@@ -360,6 +437,41 @@ def run(
                             sorted(failed),
                         )
                     pending_notice = None
+
+            if config_dir is not None and db_path is not None:
+                local_dt = datetime.fromtimestamp(clock()).astimezone()
+                today_key = local_dt.strftime("%Y-%m-%d")
+                if (
+                    pending_daily is None
+                    and 0 <= daily_report_hour <= 23
+                    and local_dt.hour >= daily_report_hour
+                    and state.get_daily_report_date() != today_key
+                ):
+                    report_text = _daily_report_text(
+                        config_dir, db_path, day=today_key
+                    )
+                    pending_daily = (report_text, allowed)
+                    pending_daily_tries = 0
+                    state.set_daily_report_date(today_key)
+
+                if pending_daily is not None:
+                    pending_daily_tries += 1
+                    failed = _broadcast_daily_report(
+                        api,
+                        state,
+                        pending_daily[1],
+                        pending_daily[0],
+                        clock,
+                    )
+                    if failed and pending_daily_tries < BROADCAST_TRIES:
+                        pending_daily = (pending_daily[0], failed)
+                    else:
+                        if failed:
+                            log.warning(
+                                "Daily report broadcast gave up for chats: %s",
+                                sorted(failed),
+                            )
+                        pending_daily = None
 
             now = clock()
             if last_sweep is None or now - last_sweep >= 60.0:

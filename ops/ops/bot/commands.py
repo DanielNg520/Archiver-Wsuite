@@ -5,6 +5,7 @@ Telegram bot command parsing and CLI execution for archiver-suite.
 
 from __future__ import annotations
 
+from datetime import date
 from pathlib import Path
 import re
 import subprocess
@@ -13,13 +14,14 @@ import time
 import typing
 
 _CMD_PATTERN = (
-    r"^/\s*(record|ar_add|ar-add|re_add|re-add|remove|list|recstatus)"
+    r"^/\s*(record|ar_add|ar-add|re_add|re-add|remove|list|recstatus|daily)"
     r"(?:@[a-zA-Z0-9_]+)?(?:\s+(.*))?$"
 )
 _CMD_RE = re.compile(_CMD_PATTERN, re.IGNORECASE)
 
 
 _VALID_HANDLE_RE = re.compile(r"^[A-Za-z0-9_.]{1,64}$")
+_VALID_DAY_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 
 
 def parse_command(text: str) -> tuple[str, str | None] | None:
@@ -47,6 +49,17 @@ def parse_command(text: str) -> tuple[str, str | None] | None:
         return ("list", None)
     if cmd == "recstatus":
         return ("status", None)
+    if cmd == "daily":
+        day_str = (args or "").strip()
+        if not day_str:
+            return ("daily", None)
+        if not _VALID_DAY_RE.match(day_str):
+            return None
+        try:
+            date.fromisoformat(day_str)
+        except ValueError:
+            return None
+        return ("daily", day_str)
 
     return None
 
@@ -59,6 +72,8 @@ def usage_hint(text: str) -> str | None:
     if not match:
         return None
     cmd = match.group(1).lower().replace("-", "_")
+    if cmd == "daily":
+        return "Usage: /daily [YYYY-MM-DD]"
     if cmd not in ("record", "ar_add", "re_add", "remove"):
         return None
     return f"Usage: /{cmd} <handle> (letters, digits, _ or ., max 64)"

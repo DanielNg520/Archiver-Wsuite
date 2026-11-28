@@ -376,6 +376,202 @@ def main() -> int:
     finally:
         ap.InstagramPlatform = real_ig_cls
 
+    # ── E. Instagram daily cycle orchestrator wiring ───────────────────────
+    import json
+    from core.daily_cycle import IG_DAILY_CYCLE_META_KEY, local_day_key
+
+    tmp_e = Path(tempfile.mkdtemp())
+    config_e, arch_e, db_e, _ = _tmp_archiver(tmp_e)
+    config_e.db_path = str(tmp_e / "suite.db")
+    config_e.scan_jitter_s = 0.0
+    config_e.instagram = types.SimpleNamespace(daily_min=2, daily_max=2)
+    calls_e: list[str] = []
+
+    class FakeDailyIGPlatform:
+        name = "instagram"
+        fetches = True
+
+        def __init__(self, config):
+            self.config = config
+            self.users = ("u1", "u2", "u3", "u4", "u5")
+
+        @staticmethod
+        def maybe_refresh_stale_cookies() -> None:
+            return
+
+        @staticmethod
+        def health_check():
+            return ap.HealthStatus.ok()
+
+        @staticmethod
+        def inter_user_delay() -> float:
+            return 0.0
+
+        def download(self, username: str, db: ItemStore) -> int:
+            calls_e.append(username)
+            return 1
+
+    scan_order_calls_e = 0
+    priority_calls_e = 0
+    real_scan_order = ItemStore.scan_order
+    real_priority_users = arch_e._priority_users
+    real_ig_cls_e = ap.InstagramPlatform
+
+    def _spy_scan_order(self_db, *args, **kwargs):
+        nonlocal scan_order_calls_e
+        scan_order_calls_e += 1
+        return real_scan_order(self_db, *args, **kwargs)
+
+    def _spy_priority_users(*args, **kwargs):
+        nonlocal priority_calls_e
+        priority_calls_e += 1
+        return real_priority_users(*args, **kwargs)
+
+    try:
+        ap.InstagramPlatform = FakeDailyIGPlatform
+        ItemStore.scan_order = _spy_scan_order
+        arch_e._priority_users = _spy_priority_users
+
+        plat_e = FakeDailyIGPlatform(config_e)
+        run_time_e = datetime.now(timezone.utc)
+
+        res_e1: dict[str, dict] = {}
+        _run(arch_e._run_one_platform(
+            plat_e, None, run_time_e, res_e1, None, asyncio.Semaphore(1),
+        ))
+        check(len(calls_e) == 2 and len(set(calls_e)) == 2
+              and set(calls_e).issubset(set(plat_e.users)),
+              "daily cycle run 1 downloads 2 distinct users from u1..u5")
+        check(len(res_e1) == 2
+              and all(v.get("status") == "ok" for v in res_e1.values()),
+              "daily cycle run 1 records ok results for both users")
+        raw_e1 = db_e.meta_get(IG_DAILY_CYCLE_META_KEY)
+        check(raw_e1 is not None,
+              "instagram_daily_cycle persisted in suite.db meta")
+        state_e1 = json.loads(raw_e1)
+        check(state_e1.get("day") == local_day_key(),
+              "daily cycle state day matches local_day_key")
+        check(len(state_e1.get("today_done", [])) == 2
+              and set(state_e1["today_done"]) == set(calls_e),
+              "daily cycle state records 2 today_done matching downloaded users")
+        check(len(state_e1.get("remaining", [])) == 3,
+              "daily cycle state leaves 3 remaining users")
+        check(scan_order_calls_e == 0 and priority_calls_e == 0,
+              "daily cycle bypasses scan_order and priority sweeps")
+
+        calls_e.clear()
+        res_e2: dict[str, dict] = {}
+        _run(arch_e._run_one_platform(
+            plat_e, None, run_time_e, res_e2, None, asyncio.Semaphore(1),
+        ))
+        check(res_e2 == {} and calls_e == [],
+              "daily cycle run 2 same day skips all users")
+
+        calls_e.clear()
+        res_e3: dict[str, dict] = {}
+        _run(arch_e._run_one_platform(
+            plat_e, "u5", run_time_e, res_e3, None, asyncio.Semaphore(1),
+        ))
+        check(calls_e == ["u5"]
+              and res_e3.get("instagram/u5", {}).get("status") == "ok",
+              "user_filter='u5' bypasses exhausted daily cap")
+    finally:
+        ap.InstagramPlatform = real_ig_cls_e
+        ItemStore.scan_order = real_scan_order
+        arch_e._priority_users = real_priority_users
+        db_e.close()
+
+    # ── F. Daily report instrumentation in _run_one_platform ───────────────
+    from core.daily_report import load_daily_summary
+
+    tmp_f = Path(tempfile.mkdtemp())
+    cfg_dir_f = tmp_f / "cfg"
+    cfg_dir_f.mkdir(parents=True, exist_ok=True)
+    (cfg_dir_f / "config.toml").write_text(
+        '[platform.x]\nusers = ["u1", "u2", "u3"]\n',
+        encoding="utf-8",
+    )
+    (cfg_dir_f / ".env").write_text("ENABLED_PLATFORMS=x\n", encoding="utf-8")
+
+    config_f, arch_f, db_f, _ = _tmp_archiver(tmp_f)
+    db_path_f = tmp_f / "suite.db"
+    config_f.db_path = str(db_path_f)
+    config_f.scan_jitter_s = 0.0
+    calls_f: list[str] = []
+
+    class FakeDailyXPlatform:
+        name = "x"
+        fetches = True
+
+        def __init__(self, healthy: bool = True):
+            self.users = ("u1", "u2", "u3")
+            self.healthy = healthy
+
+        @staticmethod
+        def maybe_refresh_stale_cookies() -> None:
+            return
+
+        def health_check(self):
+            return ap.HealthStatus.ok() if self.healthy else ap.HealthStatus.fail("expired")
+
+        @staticmethod
+        def attempt_recovery() -> bool:
+            return False
+
+        @staticmethod
+        def inter_user_delay() -> float:
+            return 0.0
+
+        def download(self, username: str, db: ItemStore) -> int:
+            calls_f.append(username)
+            if username == "u1":
+                return 1
+            if username == "u2":
+                arch_f._tripped.add("x")
+                raise RuntimeError("boom")
+            raise AssertionError(f"unexpected download for {username}")
+
+    try:
+        run_time_f = datetime.now(timezone.utc)
+        plat_f = FakeDailyXPlatform(healthy=True)
+        res_f1: dict[str, dict] = {}
+        _run(arch_f._run_one_platform(
+            plat_f, None, run_time_f, res_f1, None, asyncio.Semaphore(1),
+        ))
+        check(calls_f == ["u1", "u2"],
+              "daily report run 1 scanned u1 and u2 before trip skipped u3")
+        check(res_f1.get("x/u1", {}).get("status") == "ok"
+              and res_f1.get("x/u2", {}).get("status") == "error"
+              and res_f1.get("x/u3", {}).get("status") == "skipped",
+              "daily report run 1 produced ok, error, and circuit-skipped results")
+
+        sums_f1 = load_daily_summary(db_path_f, cfg_dir_f)
+        check(len(sums_f1) == 1 and sums_f1[0].platform == "x",
+              "load_daily_summary returns x platform summary")
+        check(sums_f1[0].updated_users == ("u1",),
+              "daily summary lists u1 in updated_users")
+        check(set(sums_f1[0].failed_users) == {"u2", "u3"}
+              and sums_f1[0].failed_users.get("u2") == "boom"
+              and sums_f1[0].failed_users.get("u3") == "circuit-tripped",
+              "daily summary records u2 boom and u3 circuit-tripped in failed_users")
+        check(sums_f1[0].platform_error is None,
+              "daily summary has no platform_error after healthy run")
+
+        arch_f2 = Archiver(config_f, db_f)
+        plat_f.healthy = False
+        res_f2: dict[str, dict] = {}
+        _run(arch_f2._run_one_platform(
+            plat_f, None, run_time_f, res_f2, None, asyncio.Semaphore(1),
+        ))
+        check(res_f2 == {} and "x" in arch_f2._tripped,
+              "daily report run 2 unhealthy platform trips and skips scan")
+        sums_f2 = load_daily_summary(db_path_f, cfg_dir_f)
+        check(len(sums_f2) == 1
+              and sums_f2[0].platform_error == "health check failed",
+              "daily summary records platform_error == 'health check failed'")
+    finally:
+        db_f.close()
+
     print(f"\nALL PASS ({_checks} checks)")
     return 0
 

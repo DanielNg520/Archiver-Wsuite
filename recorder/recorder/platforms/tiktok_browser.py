@@ -35,9 +35,9 @@ from __future__ import annotations
 
 import asyncio
 import logging
-import subprocess
-import sys
-from pathlib import Path
+
+from core.browser_cookies import launch_browser
+from core.browser_cookies import netscape_to_playwright as _netscape_to_playwright
 
 log = logging.getLogger(__name__)
 
@@ -131,7 +131,7 @@ async def _resolve_async(uid: str, cookies_file: str | None, timeout_s: float) -
             got.set()
 
     async with async_playwright() as pw:
-        browser = await _launch_chromium(pw)
+        browser = await launch_browser(pw, "chromium", headless=True)
         try:
             ctx = await browser.new_context(
                 user_agent=(
@@ -202,74 +202,6 @@ def _find_stream_url_obj(obj):
     return _walk(obj, 0)
 
 
-_install_lock = asyncio.Lock()
-_install_attempted = False
-
-
-async def _launch_chromium(pw):
-    """Launch headless Chromium, self-healing a missing/stale browser build.
-
-    Playwright pins an exact browser revision per library version. When pip or
-    uv tool bumps `playwright` (e.g. to one wanting build 1228), the Chromium
-    binaries already on disk no longer match and `launch()` raises
-    "Executable doesn't exist at ...", which would otherwise fail EVERY
-    age-restricted recording until a human manually runs `playwright install`.
-
-    So on that specific error we run `python -m playwright install chromium`
-    for the *current* interpreter (the same venv this code runs in, so it
-    lands the revision this Playwright expects) exactly once per process, then
-    retry the launch. Any other launch error, or a still-failing retry, is
-    re-raised unchanged for the caller's start-failure handling."""
-    try:
-        return await pw.chromium.launch(headless=True)
-    except Exception as e:  # noqa: BLE001 - narrowed by message below
-        if "Executable doesn't exist" not in str(e):
-            raise
-        await _ensure_browser_installed()
-        # Retry once; a second failure is real (disk full, no network, etc.).
-        return await pw.chromium.launch(headless=True)
-
-
-async def _ensure_browser_installed() -> None:
-    """Run `playwright install chromium` for this interpreter, once per process.
-
-    Guarded by a lock + flag so concurrent age-restricted resolves don't kick
-    off duplicate downloads. The download is blocking, so it runs in a thread
-    to avoid stalling the event loop."""
-    global _install_attempted
-    async with _install_lock:
-        if _install_attempted:
-            return
-        _install_attempted = True
-        log.warning(
-            "tiktok-browser: Chromium build missing/stale for the installed "
-            "Playwright; auto-running `playwright install chromium` (one-time)"
-        )
-        await asyncio.to_thread(_run_playwright_install)
-
-
-def _run_playwright_install() -> None:
-    """Blocking `python -m playwright install chromium`. Logs but never raises
-    here — a failure surfaces on the launch retry with Playwright's own error."""
-    try:
-        proc = subprocess.run(
-            [sys.executable, "-m", "playwright", "install", "chromium"],
-            capture_output=True,
-            text=True,
-            timeout=600,
-        )
-        if proc.returncode == 0:
-            log.warning("tiktok-browser: Chromium install complete")
-        else:
-            log.error(
-                "tiktok-browser: `playwright install chromium` exited %d: %s",
-                proc.returncode,
-                (proc.stderr or proc.stdout or "").strip()[-500:],
-            )
-    except Exception as e:  # noqa: BLE001 - launch retry will surface the real state
-        log.error("tiktok-browser: `playwright install chromium` failed: %s", e)
-
-
 async def _dismiss_age_prompt(page) -> None:
     """Best-effort: click through TikTok's 'sensitive/age-restricted content'
     interstitial so its JS fires the signed pull-URL request. Never raises —
@@ -300,34 +232,4 @@ def _pick_best(urls: list[str]) -> str:
     return urls[0]
 
 
-def _netscape_to_playwright(path: str) -> list[dict]:
-    """Netscape cookies.txt → Playwright add_cookies() dicts. Handles the
-    `#HttpOnly_` line prefix (which the bare `#` comment skip would otherwise
-    drop, losing sid_tt/sessionid). Best-effort; malformed lines skipped."""
-    out: list[dict] = []
-    try:
-        lines = Path(path).expanduser().read_text().splitlines()
-    except OSError:
-        return out
-    for line in lines:
-        s = line.strip()
-        http_only = False
-        if s.startswith("#HttpOnly_"):
-            s = s[len("#HttpOnly_"):]
-            http_only = True
-        elif not s or s.startswith("#"):
-            continue
-        parts = s.split("\t")
-        if len(parts) < 7:
-            continue
-        domain, _flag, cpath, secure, _expiry, name, value = parts[:7]
-        out.append({
-            "name": name,
-            "value": value,
-            # Playwright wants a leading-dot domain for host-spanning cookies.
-            "domain": domain if domain.startswith(".") else "." + domain.lstrip("."),
-            "path": cpath or "/",
-            "secure": secure.upper() == "TRUE",
-            "httpOnly": http_only,
-        })
-    return out
+

@@ -57,6 +57,7 @@ def test_catalog_parse() -> None:
         "/re-add bob",
         "/remove bob",
         "/list",
+        "/daily",
     ]
     for p1 in phase1_cmds:
         ok(catalog.parse(p1) is None, f"parse: phase 1 command '{p1}' -> None")
@@ -192,6 +193,7 @@ def test_catalog_bot_commands() -> None:
         ok(0 < len(desc) <= 60, f"bot_commands: description for '{name}' within 60 chars ({len(desc)})")
 
     ok("record" in names, "bot_commands: includes 'record'")
+    ok("daily" in names, "bot_commands: includes 'daily'")
     for tool_name in ("a", "r", "d", "o"):
         ok(tool_name in names, f"bot_commands: includes '{tool_name}'")
 
