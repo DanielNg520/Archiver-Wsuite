@@ -56,6 +56,8 @@ def main() -> int:
         "a single post 404 not found",          # per-item 404, not account-gone
         "connection reset by peer",
         "private account",                        # exists, not gone
+        "notfounderror: user is age-restricted",             # X age gate, owner: not gone
+        "notfounderror: requested user could not be found",  # ambiguous; strike-counted, not gone
     ):
         check(match_account_gone(benign) == "", f"benign text ignored: {benign!r}")
 

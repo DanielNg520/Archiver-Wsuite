@@ -4,10 +4,8 @@ Single agent doc for this repo. Read first. Traps: `CLAUDE.md`. Architecture: `R
 
 ## Findings
 
-F26 [high · 1 · 2026-11-28] platforms.py:558,:1125: detector on logger `gallery_dl` misses `twitter`/`instagram` errors; X circuit and gone detection blind; fix in [lanes ADR](Per-platform-loop-lanes-adr.md) L1 (verified)
 F27 [low · 1 · 2026-11-28] media_prep.py `_unhide`: `os.replace` overwrites visible same-name file; hidden staged debris never reaped, blocks `prune_empty_dirs` (suspected)
 F28 [low · 1 · 2026-11-28] recorder/config.py `split_seconds`: re-warns every access on bad `split_minutes`; double-parsed; bool `true` becomes 1 minute (suspected)
-F29 [low · 1 · 2026-11-28] ops/bot/loop.py `_handle_command` daily: bare `/daily` uses wall-clock day, not injected `clock`; `_selftest_bot` 11-14 fixture fails (verified)
 
 ## Commands
 
@@ -126,7 +124,7 @@ F29 [low · 1 · 2026-11-28] ops/bot/loop.py `_handle_command` daily: bare `/dai
 ## Carryover
 
 ### [Per-platform-loop-lanes-adr.md](Per-platform-loop-lanes-adr.md) — Proposed; phases L1-L5
-- **Next:** L1 (X detector logger, gone signals and strikes, gap skip) as the first TriAPI dispatch task; new session.
+- **Next:** L2 (Q1 quiet window in `config.py` `Pacing` and `orchestrator.py` `_scan`, plus selftest); new session.
 
 Last audit: 2026-11-28 wrap-up (audited through `db1da35`; 3 new findings).
 
@@ -156,6 +154,7 @@ Last audit: 2026-11-28 wrap-up (audited through `db1da35`; 3 new findings).
 ### Standing traps
 - Test-writing: DeepSeek failed fake-heavy selftests three rounds; agy wrote all four first try (2026-10-15). Prefer agy for new tests.
 - `apply_dispatch` check timeout is 120s; the full suite (~124s) exceeds it. Check with seams + the file's selftests (~75s), full run after.
+- X auth signals include bare `"401"`/`"403"` substrings; with the `twitter` logger attached, a logged tweet ID containing them would falsely trip auth (unverified risk).
 - `apply_dispatch --response` takes the stored `logs/responses/<sha>.txt` path, not the task `.out`; `--new` needs one ```python fence.
 - apply_dispatch has no paired apply: when a fix changes behaviour a test pins, apply code with compile+seams check, then the test with its selftest.
 - agy may write the target file itself and prefix prose; diff the tree after every agy call, before apply.

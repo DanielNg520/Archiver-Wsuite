@@ -77,6 +77,11 @@ def _send_with_retry(
     return None
 
 
+def _local_day(clock: Callable[[], float]) -> str:
+    """Local calendar day (YYYY-MM-DD) at the injected `clock()`."""
+    return datetime.fromtimestamp(clock()).astimezone().strftime("%Y-%m-%d")
+
+
 def _daily_report_text(
     config_dir: Path | None,
     db_path: Path | None,
@@ -111,7 +116,7 @@ def _handle_command(
         return
 
     if cmd_name == "daily":
-        reply = _daily_report_text(config_dir, db_path, day=arg)
+        reply = _daily_report_text(config_dir, db_path, day=arg or _local_day(clock))
         _send_and_track(api, state, chat_id, reply, clock)
         return
 

@@ -28,6 +28,7 @@ own archive (which doesn't tell us what was new THIS run vs. ever).
 from __future__ import annotations
 
 import abc
+import contextlib
 import logging
 import os
 import random
@@ -141,6 +142,22 @@ class _ExtractorErrorDetector(logging.Handler):
         self.note(record.getMessage())
 
 
+@contextlib.contextmanager
+def _sniff_extractor_logs(detector: logging.Handler, category: str):
+    """Attach `detector` to both `"gallery_dl"` and the extractor's category
+    logger (`"twitter"`, `"instagram"`). `Job.run()` swallows
+    `GalleryDLException` and logs it only on the category logger."""
+    gdl_logger = logging.getLogger("gallery_dl")
+    cat_logger = logging.getLogger(category)
+    gdl_logger.addHandler(detector)
+    cat_logger.addHandler(detector)
+    try:
+        yield
+    finally:
+        cat_logger.removeHandler(detector)
+        gdl_logger.removeHandler(detector)
+
+
 # ── Platform ABC ──────────────────────────────────────────────────────────────
 
 class Platform(abc.ABC):
@@ -157,9 +174,18 @@ class Platform(abc.ABC):
     """
     name: str
     fetches: bool = True
+    _SESSION_DEATH_THRESHOLD: int = 5
+    # Per-platform remediation text appended to the session-death AuthError.
+    _SESSION_DEATH_HINT: str = ""
 
     def __init__(self, config: "Config"):
         self.config = config
+        # Per-run state (platforms are rebuilt every run). `_session_alive`
+        # flips True once any profile in this run resolved; `last_not_found`
+        # tells the orchestrator the last user ended not-found with zero media.
+        self._consec_notfound = 0
+        self._session_alive = False
+        self.last_not_found = False
 
     def download_root(self, username: str) -> Path:
         """Returns {output_dir}/{platform}/{username}/, ensures it exists."""
@@ -174,6 +200,32 @@ class Platform(abc.ABC):
         gap so a multi-account cycle doesn't advance on a fixed metronome —
         even spacing is itself a bot tell."""
         return self.config.sleep_max * 2
+
+    def _record_notfound_outcome(self, not_found: bool, new: int) -> None:
+        """Track consecutive not-found+empty users to detect a dead session.
+
+        Any resolved profile breaks the streak (even with zero new files) and
+        marks `_session_alive`. X has ~150 users mostly yielding 0 new and up
+        to ~25 dead ones; resetting only on media would let dead users
+        accumulate across a whole run and trip X's circuit every run. A dead
+        session reports EVERY profile not-found, so the guard still fires.
+        """
+        missing = not_found and new == 0
+        self.last_not_found = missing
+        if missing:
+            self._consec_notfound += 1
+            if self._consec_notfound >= self._SESSION_DEATH_THRESHOLD:
+                msg = (
+                    f"{self.name} session appears dead: "
+                    f"{self._consec_notfound} consecutive profiles reported "
+                    f"'could not be found' with zero media."
+                )
+                if self._SESSION_DEATH_HINT:
+                    msg = f"{msg} {self._SESSION_DEATH_HINT}"
+                raise AuthError(msg)
+        else:
+            self._consec_notfound = 0
+            self._session_alive = True
 
     @property
     @abc.abstractmethod
@@ -403,6 +455,11 @@ class XPlatform(Platform):
     Returns False → circuit breaker will skip this platform for the run.
     """
     name = "x"
+    _SESSION_DEATH_HINT = (
+        "Refresh X_AUTH_TOKEN, X_CT0 and X_TWID in .env before resuming."
+    )
+    # Owner-approved 3-strike retirement (lanes ADR X2).
+    _NOTFOUND_STRIKES = 3
 
     def __init__(self, config: "Config"):
         super().__init__(config)
@@ -555,9 +612,7 @@ class XPlatform(Platform):
             for key, value in extractor_cfg.items():
                 gallery_dl.config.set(("extractor", "twitter"), key, value)
 
-            gdl_logger = logging.getLogger("gallery_dl")
-            gdl_logger.addHandler(detector)
-            try:
+            with _sniff_extractor_logs(detector, "twitter"):
                 # Pass 1: the media timeline (original-tweet media only).
                 log.info("  gallery-dl → @%s (media)", username)
                 _run(f"https://x.com/{username}/media")
@@ -568,8 +623,6 @@ class XPlatform(Platform):
                 gallery_dl.config.set(("extractor", "twitter"), "replies", True)
                 log.info("  gallery-dl → @%s (replies)", username)
                 _run(f"https://x.com/{username}/with_replies")
-            finally:
-                gdl_logger.removeHandler(detector)
 
         # Auth failure takes precedence: it's recoverable, so never retire an
         # account when the real problem is our own expired cookies.
@@ -580,7 +633,47 @@ class XPlatform(Platform):
         if detector.account_gone:
             raise AccountGoneError(detector.gone_reason or "account not found")
 
-        return _register_new_files(self.name, username, user_dir, before, db)
+        new = _register_new_files(self.name, username, user_dir, before, db)
+        self._record_notfound_outcome(detector.not_found, new)
+        self._record_notfound_strike(username, detector.not_found and new == 0, db)
+        return new
+
+    def _record_notfound_strike(self, username: str, missing: bool,
+                                db: "ItemStore") -> None:
+        """Persist per-user not-found strikes across runs, retiring at 3.
+
+        Deferred while `_session_alive` is False: a dead session reports every
+        user not-found and the streak guard only trips after N-1 users, so
+        counting before the session is proven alive would wrongly retire live
+        accounts over repeated dead-session runs.
+        """
+        key = f"x_notfound:{username}"
+        raw = db.meta_get(key)
+        try:
+            prev = int(raw) if raw is not None else 0
+        except ValueError:
+            prev = 0
+
+        if not missing:
+            if prev != 0:
+                db.meta_set(key, "0")
+            return
+
+        if not self._session_alive:
+            log.info(
+                "  @%s not found; strike deferred (no profile resolved yet this run)",
+                username,
+            )
+            return
+
+        n = prev + 1
+        if n >= self._NOTFOUND_STRIKES:
+            db.meta_set(key, "0")
+            raise AccountGoneError(
+                f"could not be found on {n} consecutive passes with zero new files"
+            )
+        db.meta_set(key, str(n))
+        log.info("  @%s not found (strike %d/%d)", username, n, self._NOTFOUND_STRIKES)
 
 
 # ══════════════════════════════════════════════════════════════════════════════
@@ -903,15 +996,17 @@ class InstagramPlatform(Platform):
     # $IG_SESSION_DEATH_THRESHOLD.
     _SESSION_DEATH_THRESHOLD = int(
         os.environ.get("IG_SESSION_DEATH_THRESHOLD", "5"))
+    _SESSION_DEATH_HINT = (
+        "The sessionid is likely invalidated by a challenge/bot-flag "
+        "(cookie expiry is not the signal). Refresh cookies/instagram.txt "
+        "and clear any pending IG checkpoint before resuming."
+    )
 
     def __init__(self, config: "Config"):
         super().__init__(config)
         assert config.instagram is not None, \
             "InstagramPlatform requires Config.instagram to be set"
         self.ig_cfg: InstagramConfig = config.instagram
-        # Consecutive not-found+empty users seen in the CURRENT run (heavy pass
-        # only). Reset by any user that yields media; escalates at threshold.
-        self._consec_notfound = 0
 
     @property
     def users(self) -> tuple[str, ...]:
@@ -988,21 +1083,6 @@ class InstagramPlatform(Platform):
         log.info("  stories → @%s", username)
         return self._download_impl(username, db, include="stories",
                                    date_min_ts=None, label="stories")
-
-    def _record_notfound_outcome(self, not_found: bool, new: int) -> None:
-        if not_found and new == 0:
-            self._consec_notfound += 1
-            if self._consec_notfound >= self._SESSION_DEATH_THRESHOLD:
-                raise AuthError(
-                    f"Instagram session appears dead: "
-                    f"{self._consec_notfound} consecutive profiles reported "
-                    f"'could not be found' with zero media. The sessionid is "
-                    f"likely invalidated by a challenge/bot-flag (cookie "
-                    f"expiry is not the signal). Refresh cookies/instagram.txt "
-                    f"and clear any pending IG checkpoint before resuming."
-                )
-        elif new > 0:
-            self._consec_notfound = 0
 
     def _download_hybrid(self, username: str, db: "ItemStore", user_dir: Path,
                          before: set[Path], date_min_ts: int | None) -> int:
@@ -1122,23 +1202,20 @@ class InstagramPlatform(Platform):
             for key, value in extractor_cfg.items():
                 gallery_dl.config.set(("extractor", "instagram"), key, value)
 
-            gdl_logger = logging.getLogger("gallery_dl")
-            gdl_logger.addHandler(detector)
-            try:
-                job = gallery_dl.job.DownloadJob(url)
-                job.run()
-            except gallery_dl.exception.AuthenticationError as e:
-                detector.auth_failed = True
-                log.error("  gallery-dl auth error: %s", e)
-            except Exception as e:
-                if type(e).__name__ == "NotFoundError":
-                    detector.account_gone = True
-                    detector.gone_reason = str(e).strip()[:200] or "profile not found"
-                else:
-                    detector.note(str(e))
-                log.error("  gallery-dl error for @%s: %s", username, e)
-            finally:
-                gdl_logger.removeHandler(detector)
+            with _sniff_extractor_logs(detector, "instagram"):
+                try:
+                    job = gallery_dl.job.DownloadJob(url)
+                    job.run()
+                except gallery_dl.exception.AuthenticationError as e:
+                    detector.auth_failed = True
+                    log.error("  gallery-dl auth error: %s", e)
+                except Exception as e:
+                    if type(e).__name__ == "NotFoundError":
+                        detector.account_gone = True
+                        detector.gone_reason = str(e).strip()[:200] or "profile not found"
+                    else:
+                        detector.note(str(e))
+                    log.error("  gallery-dl error for @%s: %s", username, e)
 
         # Auth/challenge is recoverable → never retire on it.
         if detector.auth_failed:

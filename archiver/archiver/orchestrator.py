@@ -833,16 +833,27 @@ class Archiver:
                 # before the very first scan of the whole walk), circuit check,
                 # status hook, and the archive call — shared by the priority
                 # passes and the main walk so re-injected scans are paced and
-                # reported identically.
+                # reported identically. The gap is also skipped when the
+                # previous scan made no real fetch (retired as banned, ended
+                # not-found, or skipped by a tripped circuit).
                 walked = [0]
+                skip_gap = [False]
 
                 async def _scan(username: str) -> None:
                     if walked[0] > 0:
-                        gap = platform.inter_user_delay()
-                        log.debug("[%s] inter-user pacing: sleeping %.0fs "
-                                  "before @%s", platform.name, gap, username)
-                        await asyncio.sleep(gap)
+                        if skip_gap[0]:
+                            log.debug(
+                                "[%s] inter-user pacing skipped before @%s — "
+                                "previous scan made no fetch",
+                                platform.name, username,
+                            )
+                        else:
+                            gap = platform.inter_user_delay()
+                            log.debug("[%s] inter-user pacing: sleeping %.0fs "
+                                      "before @%s", platform.name, gap, username)
+                            await asyncio.sleep(gap)
                     walked[0] += 1
+                    skip_gap[0] = False
                     if platform.name in self._tripped:
                         log.warning("[%s/%s] skipped — circuit tripped this run",
                                     platform.name, username)
@@ -853,6 +864,7 @@ class Archiver:
                             db, platform.name, username,
                             results[f"{platform.name}/{username}"],
                         )
+                        skip_gap[0] = True
                         return
                     key = f"{platform.name}/{username}"
                     if on_user is not None:
@@ -884,6 +896,11 @@ class Archiver:
                         _record_daily_user(
                             db, platform.name, username, results[key],
                         )
+                    status = results[key].get("status")
+                    skip_gap[0] = status == "banned" or (
+                        status == "ok"
+                        and getattr(platform, "last_not_found", False)
+                    )
 
                 def _priority_pass() -> list[str]:
                     # Fresh random order every pass — no fixed priority sweep.

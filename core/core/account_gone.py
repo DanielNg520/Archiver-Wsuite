@@ -28,6 +28,7 @@ ACCOUNT_GONE_SIGNALS = (
     "account is suspended",
     "account suspended",
     "has been suspended",
+    "user is suspended",
     "user not found",
     "account does not exist",
     "user does not exist",

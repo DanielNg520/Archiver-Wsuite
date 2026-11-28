@@ -1,6 +1,6 @@
 # ADR: Per-Platform Loop Lanes and Bot-Detection Protection
 
-Status: Proposed
+Status: Accepted (owner, 2026-11-28); L1 live, L2 next
 
 ## Context
 
@@ -61,8 +61,8 @@ Status: Proposed
 - **Human-like session:** Instagram hybrid mode uses Playwright Firefox; TikTok recorder runs keepalive browsing (`core/core/browser_cookies.py`).
 - **Instagram volume:** 2-3 random users per local day; stories sweeper off (`core/core/daily_cycle.py`).
 - **Cookie write guard:** Instagram cookies are never saved after a `/accounts/login/` or `/challenge/` redirect.
-- **Circuit breaker:** Auth failure pauses that platform for the run (`_tripped`); blind for X and Instagram gallery-dl until X1.
-- **Dead-session guard:** 5 consecutive not-found users in one run raise `AuthError` (`_SESSION_DEATH_THRESHOLD`); X joins in X2.
+- **Circuit breaker:** Auth failure pauses that platform for the run (`_tripped`); `_sniff_extractor_logs` attaches `_ExtractorErrorDetector` to `gallery_dl` plus `twitter`/`instagram` loggers (`platforms.py`).
+- **Dead-session guard:** In `Platform._record_notfound_outcome`, 5 consecutive not-found+empty users raise `AuthError` (`_SESSION_DEATH_THRESHOLD`) for X and Instagram; resolved profiles reset it and gate X strikes.
 - **Quiet window:** Daily `01-08` local pause per platform with jittered edges (Q1).
 
 ## Decisions
