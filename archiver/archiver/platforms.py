@@ -201,6 +201,11 @@ class Platform(abc.ABC):
         even spacing is itself a bot tell."""
         return self.config.sleep_max * 2
 
+    @property
+    def quiet_hours(self) -> tuple[int, int] | None:
+        """Local (start, end) hour window when this platform pauses, or None."""
+        return None
+
     def _record_notfound_outcome(self, not_found: bool, new: int) -> None:
         """Track consecutive not-found+empty users to detect a dead session.
 
@@ -476,6 +481,10 @@ class XPlatform(Platform):
         p = self.x_cfg.pacing
         return random.uniform(p.user_gap_min, p.user_gap_max)
 
+    @property
+    def quiet_hours(self) -> tuple[int, int] | None:
+        return self.x_cfg.pacing.quiet_hours
+
     def health_check(self) -> HealthStatus:
         if not self.x_cfg.auth_token:
             return HealthStatus.fail("X_AUTH_TOKEN is empty")
@@ -708,6 +717,10 @@ class TikTokPlatform(Platform):
     def inter_user_delay(self) -> float:
         p = self.tt_cfg.pacing
         return random.uniform(p.user_gap_min, p.user_gap_max)
+
+    @property
+    def quiet_hours(self) -> tuple[int, int] | None:
+        return self.tt_cfg.pacing.quiet_hours
 
     def health_check(self) -> HealthStatus:
         return _cookies_file_health(self.tt_cfg.cookies_file, self.AUTH_COOKIES)
@@ -1055,6 +1068,10 @@ class InstagramPlatform(Platform):
             return random.uniform(15.0, 45.0)
         p = self.ig_cfg.pacing
         return random.uniform(p.user_gap_min, p.user_gap_max)
+
+    @property
+    def quiet_hours(self) -> tuple[int, int] | None:
+        return self.ig_cfg.pacing.quiet_hours
 
     def stories_inter_user_delay(self) -> float:
         """Shorter between-user gap for the stories fast lane — a story sweep

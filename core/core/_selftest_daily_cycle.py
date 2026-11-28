@@ -23,6 +23,7 @@ from core.daily_cycle import (  # noqa: E402
     local_day_key,
     mark_user_done,
     plan_daily_users,
+    quiet_wait_seconds,
 )
 from core.store import ItemStore  # noqa: E402
 
@@ -392,6 +393,90 @@ def test_cycle_summary() -> None:
     check("cycle=2" in s_active, "active summary contains cycle number")
 
 
+def test_quiet_wait_seconds() -> None:
+    print("\n[quiet_wait_seconds]")
+
+    def local_dt(day: int, hour: int, minute: int = 0) -> datetime:
+        return datetime(2026, 11, day, hour, minute).astimezone()
+
+    check(
+        quiet_wait_seconds(None, salt="acct", now=local_dt(20, 4), rng=random.Random(1)) == 0.0,
+        "None hours returns 0.0",
+    )
+    check(
+        quiet_wait_seconds((3, 3), salt="acct", now=local_dt(20, 3, 30), rng=random.Random(1))
+        == 0.0,
+        "equal start and end hours returns 0.0",
+    )
+    check(
+        quiet_wait_seconds((1, 8), salt="acct", now=local_dt(20, 12), rng=random.Random(1)) == 0.0,
+        "outside quiet window returns 0.0",
+    )
+
+    deep_wait = quiet_wait_seconds(
+        (1, 8), salt="acct", now=local_dt(20, 4), rng=random.Random(2)
+    )
+    check(
+        4 * 3600 <= deep_wait <= 4 * 3600 + 30 * 60,
+        "deep inside window waits between 4h and 4h30m",
+    )
+
+    check(
+        quiet_wait_seconds((1, 8), salt="acct", now=local_dt(20, 1, 31), rng=random.Random(3))
+        > 0.0,
+        "just past max jittered start is active",
+    )
+    check(
+        quiet_wait_seconds((1, 8), salt="acct", now=local_dt(20, 0, 59), rng=random.Random(3))
+        == 0.0,
+        "just before window start hour returns 0.0",
+    )
+    check(
+        quiet_wait_seconds((1, 8), salt="acct", now=local_dt(20, 8, 0), rng=random.Random(3))
+        == 0.0,
+        "exact window end returns 0.0",
+    )
+
+    check(
+        quiet_wait_seconds((22, 6), salt="acct", now=local_dt(20, 23, 45), rng=random.Random(4))
+        > 0.0,
+        "midnight-wrap window active before midnight",
+    )
+    wrap_wait = quiet_wait_seconds(
+        (22, 6), salt="acct", now=local_dt(21, 3, 0), rng=random.Random(5)
+    )
+    check(wrap_wait > 0.0, "midnight-wrap window active after midnight")
+    check(
+        3 * 3600 <= wrap_wait <= 3 * 3600 + 30 * 60,
+        "midnight-wrap 03:00 waits between 3h and 3h30m",
+    )
+    check(
+        quiet_wait_seconds((22, 6), salt="acct", now=local_dt(21, 12, 0), rng=random.Random(5))
+        == 0.0,
+        "outside midnight-wrap window returns 0.0",
+    )
+
+    def first_positive_minute(day: int, salt: str) -> int | None:
+        for minute in range(32):
+            wait = quiet_wait_seconds(
+                (1, 8), salt=salt, now=local_dt(day, 1, minute), rng=random.Random(6)
+            )
+            if wait > 0.0:
+                return minute
+        return None
+
+    scan_a = first_positive_minute(20, "acct-a")
+    scan_b = first_positive_minute(20, "acct-a")
+    check(scan_a is not None and scan_a == scan_b, "start jitter stable across scans")
+
+    distinct_days = {first_positive_minute(day, "acct-a") for day in range(15, 25)}
+    distinct_salts = {first_positive_minute(20, f"acct-{idx}") for idx in range(8)}
+    check(
+        len(distinct_days) >= 2 and len(distinct_salts) >= 2,
+        "start jitter varies across days and salts",
+    )
+
+
 def main() -> int:
     print("core.daily_cycle self-test")
     test_local_day_key()
@@ -404,6 +489,7 @@ def main() -> int:
     test_small_roster_and_edge_cases()
     test_itemstore_persistence()
     test_cycle_summary()
+    test_quiet_wait_seconds()
     print(f"\nALL PASS ({passed} checks)")
     return 0
 

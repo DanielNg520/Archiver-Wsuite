@@ -42,6 +42,7 @@ from core.daily_cycle import (
     local_day_key,
     mark_user_done,
     plan_daily_users,
+    quiet_wait_seconds,
 )
 from core.daily_report import record_platform_error, record_user_scan
 from core.scan_order import due_for_reinjection, auto_priority
@@ -835,12 +836,23 @@ class Archiver:
                 # passes and the main walk so re-injected scans are paced and
                 # reported identically. The gap is also skipped when the
                 # previous scan made no real fetch (retired as banned, ended
-                # not-found, or skipped by a tripped circuit).
+                # not-found, or skipped by a tripped circuit). A configured
+                # quiet-window pause also happens here, before each user.
                 walked = [0]
                 skip_gap = [False]
 
                 async def _scan(username: str) -> None:
-                    if walked[0] > 0:
+                    wait = quiet_wait_seconds(
+                        getattr(platform, "quiet_hours", None),
+                        salt=platform.name,
+                    )
+                    if wait > 0:
+                        log.info(
+                            "[%s] quiet window — pausing %.0f min before @%s",
+                            platform.name, wait / 60, username,
+                        )
+                        await asyncio.sleep(wait)
+                    elif walked[0] > 0:
                         if skip_gap[0]:
                             log.debug(
                                 "[%s] inter-user pacing skipped before @%s — "

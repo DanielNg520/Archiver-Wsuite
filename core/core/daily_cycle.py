@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from collections.abc import Sequence
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import json
 import random
 
@@ -48,6 +48,50 @@ def local_day_key(now: datetime | None = None) -> str:
     else:
         local_dt = now.astimezone()
     return local_dt.strftime("%Y-%m-%d")
+
+
+def quiet_wait_seconds(
+    hours: tuple[int, int] | None,
+    *,
+    salt: str,
+    now: datetime | None = None,
+    rng: random.Random | None = None,
+) -> float:
+    """Return seconds to pause inside the daily local quiet window, or 0.0.
+
+    Window start gets a deterministic 0-30 min per-day/salt jitter and active
+    waits add 0-30 min from ``rng``; DST shifts can make the pause up to an
+    hour off (accepted).
+    """
+    if hours is None:
+        return 0.0
+    start_hour, end_hour = hours
+    if start_hour == end_hour:
+        return 0.0
+
+    if now is None:
+        local_dt = datetime.now().astimezone()
+    elif now.tzinfo is None or now.utcoffset() is None:
+        local_dt = now.replace(tzinfo=timezone.utc).astimezone()
+    else:
+        local_dt = now.astimezone()
+
+    today = local_dt.date()
+    active_rng = random if rng is None else rng
+    for day_offset in (-1, 0):
+        start_date = today + timedelta(days=day_offset)
+        end_date = start_date if start_hour < end_hour else start_date + timedelta(days=1)
+        start_base = datetime(
+            start_date.year, start_date.month, start_date.day, start_hour, tzinfo=local_dt.tzinfo
+        )
+        end_dt = datetime(
+            end_date.year, end_date.month, end_date.day, end_hour, tzinfo=local_dt.tzinfo
+        )
+        start_jitter = random.Random(f"{salt}:{start_date.isoformat()}").uniform(0.0, 30 * 60)
+        start_dt = start_base + timedelta(seconds=start_jitter)
+        if start_dt <= local_dt < end_dt:
+            return (end_dt - local_dt).total_seconds() + active_rng.uniform(0.0, 30 * 60)
+    return 0.0
 
 
 def load_cycle_state(raw: str | None) -> dict:

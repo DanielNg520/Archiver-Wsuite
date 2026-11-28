@@ -40,6 +40,7 @@ NOTE on frozen + PolicyStore:
 from __future__ import annotations
 
 import logging
+import os
 from dataclasses import dataclass, field
 
 from dotenv import load_dotenv
@@ -84,6 +85,25 @@ def _opti(key: str, default: int) -> int:
         log.warning("config: %s=%r is not an integer — using default %s",
                     key, raw, default)
         return default
+
+
+def _opt_hours(key: str, default: tuple[int, int] | None) -> tuple[int, int] | None:
+    """Optional `HH-HH` local quiet-hours window. Unset falls back to
+    `default`; an explicit blank value disables the window (returns None)."""
+    if key not in os.environ:
+        return default
+    raw = os.environ[key]
+    stripped = raw.strip()
+    if not stripped:
+        return None
+    parts = stripped.split("-")
+    if len(parts) == 2 and all(1 <= len(p) <= 2 and p.isascii() and p.isdigit() for p in parts):
+        start, end = int(parts[0]), int(parts[1])
+        if 0 <= start <= 23 and 0 <= end <= 23 and start != end:
+            return (start, end)
+    log.warning("config: %s=%r is not a valid HH-HH hour window — using default %s",
+                key, raw, default)
+    return default
 
 
 # gallery-dl's `browser` option accepts "<name>" or "<name>:<platform>" and sets
@@ -138,6 +158,8 @@ class Pacing:
         first run or a --full-history re-arm has no date floor, so it's left to
         walk fully. 0 disables. yt-dlp platforms (TikTok) ignore this — their
         equivalent is break_on_existing.
+      - quiet_hours: `(start, end)` local hour window (0–23, may wrap midnight)
+        during which scanning pauses to mimic human sleep, or None to disable.
     """
     sleep_request_min: float
     sleep_request_max: float
@@ -148,6 +170,7 @@ class Pacing:
     user_gap_min:      float
     user_gap_max:      float
     abort_after:       int = 20
+    quiet_hours:       tuple[int, int] | None = None
 
     @classmethod
     def from_env(cls, prefix: str, *, defaults: "Pacing") -> "Pacing":
@@ -165,6 +188,7 @@ class Pacing:
             user_gap_min      = _optf(f"{p}_USER_GAP_MIN",      defaults.user_gap_min),
             user_gap_max      = _optf(f"{p}_USER_GAP_MAX",      defaults.user_gap_max),
             abort_after       = _opti(f"{p}_ABORT_AFTER",       defaults.abort_after),
+            quiet_hours       = _opt_hours(f"{p}_QUIET_HOURS",  defaults.quiet_hours),
         )
 
 
@@ -177,6 +201,7 @@ _IG_PACING_DEFAULTS = Pacing(
     sleep_429         = 900.0,          # 15-min back-off on rate-limit
     retries           = 3,
     user_gap_min      = 180.0, user_gap_max    = 420.0,   # 3–7 min between users
+    quiet_hours       = (1, 8),                           # 01:00–08:00 local sleep pause
 )
 _TIKTOK_PACING_DEFAULTS = Pacing(
     sleep_request_min = 15.0, sleep_request_max = 30.0,
@@ -184,6 +209,7 @@ _TIKTOK_PACING_DEFAULTS = Pacing(
     sleep_429         = 900.0,          # 15-min back-off (safety over speed)
     retries           = 3,             # low on purpose — sleep_429 does the waiting
     user_gap_min      = 120.0, user_gap_max    = 240.0,   # 2–4 min between users
+    quiet_hours       = (1, 8),                           # 01:00–08:00 local sleep pause
 )
 # X/Twitter had NO pacing block before 2026-07-25 — it ran on the flat global
 # SLEEP with no request jitter, no 429 back-off, and a fixed user metronome
@@ -196,6 +222,7 @@ _X_PACING_DEFAULTS = Pacing(
     sleep_429         = 900.0,          # 15-min back-off on rate-limit
     retries           = 3,
     user_gap_min      = 120.0, user_gap_max    = 300.0,   # 2–5 min between users
+    quiet_hours       = (1, 8),                           # 01:00–08:00 local sleep pause
 )
 
 

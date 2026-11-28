@@ -123,8 +123,10 @@ F28 [low · 1 · 2026-11-28] recorder/config.py `split_seconds`: re-warns every 
 
 ## Carryover
 
-### [Per-platform-loop-lanes-adr.md](Per-platform-loop-lanes-adr.md) — Proposed; phases L1-L5
-- **Next:** L2 (Q1 quiet window in `config.py` `Pacing` and `orchestrator.py` `_scan`, plus selftest); new session.
+### [Per-platform-loop-lanes-adr.md](Per-platform-loop-lanes-adr.md) - Accepted; phases L1-L5
+- **Next:** L3 (lane runner, loop mode switch, shared-tail split, housekeeping in `cli.py`/`orchestrator.py`, `_selftest_cli.py` lane and rollback cases); new session.
+- **Seam:** IG stories lane (`run_stories`) has no quiet check; harmless while sweeper is off, revisit if re-enabled.
+- **Seam:** With `ARCHIVER_MAX_CONCURRENT_PLATFORMS>0`, quiet sleep holds the platform semaphore (default 0, unaffected).
 
 Last audit: 2026-11-28 wrap-up (audited through `db1da35`; 3 new findings).
 
