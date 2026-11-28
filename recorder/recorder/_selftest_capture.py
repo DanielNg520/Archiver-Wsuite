@@ -153,6 +153,55 @@ def test_terminate_kills_whole_group(tmp: Path) -> None:
     check(s1 == s2, "the orphan is not still writing the file after terminate")
 
 
+def test_terminate_kills_sigterm_ignoring_child(tmp: Path) -> None:
+    print("\n── _terminate SIGKILLs a child that ignores SIGTERM after leader exits ──")
+    tmp.mkdir(parents=True, exist_ok=True)
+    childfile = tmp / "child.out"
+    pidfile = tmp / "childpid"
+    writer_py = tmp / "writer.py"
+    writer_py.write_text(
+        "import signal, sys, time\n"
+        "signal.signal(signal.SIGTERM, signal.SIG_IGN)\n"
+        "while True:\n"
+        "    with open(sys.argv[1], 'a') as f:\n"
+        "        f.write('x\\n')\n"
+        "    time.sleep(0.1)\n"
+    )
+    parent_py = tmp / "parent.py"
+    parent_py.write_text(
+        "import pathlib, subprocess, sys\n"
+        "child = subprocess.Popen([sys.executable, sys.argv[1], sys.argv[2]])\n"
+        "pathlib.Path(sys.argv[3]).write_text(str(child.pid))\n"
+        "child.wait()\n"
+    )
+    proc = subprocess.Popen(
+        [sys.executable, str(parent_py), str(writer_py),
+         str(childfile), str(pidfile)],
+        **_procgroup.popen_kwargs())
+
+    cap = StreamCapture(str(tmp), None)
+    cap._proc = proc
+    deadline = time.time() + 10            # wait until writer registered SIG_IGN
+    while time.time() < deadline and not (pidfile.exists() and childfile.exists()):
+        time.sleep(0.1)
+    time.sleep(0.3)
+    child_pid = int(pidfile.read_text().strip())
+    check(_pid_alive(child_pid), "writer child is running before terminate")
+
+    cap._terminate()
+
+    check(proc.poll() is not None, "parent (yt-dlp stand-in) terminated")
+    time.sleep(0.4)
+    check(not _pid_alive(child_pid),
+          "SIGTERM-ignoring child killed via group SIGKILL — NO orphan")
+    check(not _procgroup.group_alive(proc),
+          "process group has no surviving members after terminate")
+    s1 = childfile.stat().st_size
+    time.sleep(0.4)
+    s2 = childfile.stat().st_size
+    check(s1 == s2, "the orphan is not still writing the file after terminate")
+
+
 def test_remux_missing_or_empty_source(tmp: Path) -> None:
     print("\n── remux: vanished / empty source → nothing-to-convert, no loss ──")
     tmp.mkdir(parents=True, exist_ok=True)
@@ -397,6 +446,7 @@ def main() -> int:
     with tempfile.TemporaryDirectory() as d:
         root = Path(d)
         test_terminate_kills_whole_group(root / "grp")
+        test_terminate_kills_sigterm_ignoring_child(root / "grp_ignore")
         test_stall_guard_terminates_on_no_growth(root / "stall")
         test_remux_missing_or_empty_source(root / "rx")
 

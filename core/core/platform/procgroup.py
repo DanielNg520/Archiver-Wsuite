@@ -16,13 +16,15 @@ API — all operate on a ``subprocess.Popen`` (``proc``):
   popen_kwargs() -> dict     # spread into Popen(...) to make its own group
   terminate(proc) -> bool    # graceful stop of the whole group; False = unreachable
   kill(proc)      -> bool     # forceful kill of the whole tree;  False = unreachable
+  group_alive(proc) -> bool  # True while any group member exists
   terminate_pid(pid) -> bool # stop a worker known only by pid (recorder stop)
 
 Mapping:
 
   POSIX    spawn  start_new_session=True (new session ⇒ new process group)
-           term   SIGTERM to the group   (os.killpg(getpgid(pid), …))
+           term   SIGTERM to the group   (pgid == proc.pid, survives leader exit)
            kill   SIGKILL to the group
+           alive  signal 0 to the group
 
 A False return means the group could not be signalled (already exited, not
 permitted); the caller falls back to acting on the bare pid.
@@ -42,7 +44,8 @@ def _signal_group(proc: "subprocess.Popen | None", sig: int) -> bool:
     if proc is None:
         return False
     try:
-        os.killpg(os.getpgid(proc.pid), sig)
+        # start_new_session=True sets pgid == proc.pid; stays signalable after leader exit.
+        os.killpg(proc.pid, sig)
         return True
     except (ProcessLookupError, PermissionError, OSError):
         return False
@@ -54,6 +57,10 @@ def terminate(proc: "subprocess.Popen | None") -> bool:
 
 def kill(proc: "subprocess.Popen | None") -> bool:
     return _signal_group(proc, signal.SIGKILL)
+
+
+def group_alive(proc: "subprocess.Popen | None") -> bool:
+    return _signal_group(proc, 0)
 
 
 def terminate_pid(pid: int) -> bool:

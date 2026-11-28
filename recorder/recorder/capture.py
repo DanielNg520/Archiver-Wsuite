@@ -301,11 +301,14 @@ class StreamCapture:
         escalating to a forceful group/tree kill if it ignores us. Group-signalling
         is what guarantees the ffmpeg downloader dies with yt-dlp instead of being
         orphaned and left writing the recording file (see start()). Falls back to
-        acting on the lone pid if the group can't be reached (already gone). The
+        acting on the lone pid if the group can't be reached (already gone).
+        Completion means the whole group is gone, not just yt-dlp. The
         OS-specific signalling (POSIX SIGTERM/SIGKILL to the group) lives in
         core.platform.procgroup."""
         if self._proc is None:
             return
+        proc = self._proc
+        escalated = False
         if not _procgroup.terminate(self._proc):
             self._proc.terminate()
         try:
@@ -318,6 +321,25 @@ class StreamCapture:
                 self._proc.wait(timeout=5)
             except subprocess.TimeoutExpired:
                 log.error("capture: yt-dlp survived kill — possible orphan")
+                return
+            escalated = True
+
+        def _wait_group_exit(timeout: float) -> bool:
+            deadline = time.monotonic() + timeout
+            while _procgroup.group_alive(proc):
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    return False
+                time.sleep(min(0.1, remaining))
+            return True
+
+        if not escalated:
+            if _wait_group_exit(5):
+                return
+            log.warning("capture: group member(s) outlived yt-dlp — killing")
+            _procgroup.kill(proc)
+        if not _wait_group_exit(5):
+            log.error("capture: group member(s) survived kill — possible orphan")
 
     def _recorded_bytes(self) -> int:
         """Total bytes written so far for this run. output_files() already
