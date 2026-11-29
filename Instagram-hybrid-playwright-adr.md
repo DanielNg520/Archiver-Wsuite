@@ -4,7 +4,7 @@ Status: Implemented
 
 ## Context
 
-- `InstagramPlatform` downloads via `gallery-dl` direct HTTP/API calls, resets `csrftoken` per init, sweeps all ~77 users every 2–4h cycle with staleness+jitter+priority re-injection, and runs `stories-sweeper` on all users every 3h (`INSTAGRAM_STORIES_INTERVAL=10800`).
+- `InstagramPlatform` downloads via `gallery-dl` direct HTTP/API calls, resets `csrftoken` per init, sweeps all ~77 users every shared 2–4h loop cycle (pre-lanes) with staleness+jitter+priority re-injection, and runs `stories-sweeper` on all users every 3h (`INSTAGRAM_STORIES_INTERVAL=10800`).
 - Owner requested turning Instagram download ON, turning off those anti-bot/anti-detection patterns, and instead downloading **2–3 random users per local calendar day** via headless Playwright hybrid browsing until all users finish one cycle, then starting a new cycle.
 
 ## Architecture

@@ -163,10 +163,15 @@ ops health
 1. **At boot**, systemd starts dispatcher, recorder, archiver.
 2. **Dispatcher** connects to Telegram and polls `items` every 2s. On startup it
    runs the watchdog (reverts stuck `sending` rows).
-3. **Archiver** runs a cycle: for each configured user on each platform, it
-   downloads new media and inserts pending `items` rows (priority 10), then
-   sleeps 2–4h and repeats. If the recorder holds the TikTok lock, it skips
-   TikTok downloads that cycle.
+3. **Archiver** runs in `ARCHIVER_LOOP_MODE=lanes` (default): one lane thread
+   per fetching platform on its own cadence, without waiting on the slowest
+   platform. Each lane downloads new media for configured users and inserts
+   pending `items` rows (priority 10), pausing daily in `<PLATFORM>_QUIET_HOURS`
+   (default `01-08` local). X and TikTok lanes sleep `--min`/`--max` (default
+   2–4h) after each pass; Instagram lane ticks every `INSTAGRAM_LANE_INTERVAL`
+   (default 3600 s, ±10% jitter) and downloads 2–3 daily users.
+   `ARCHIVER_LOOP_MODE=single` restores the old single shared cycle. If the
+   recorder holds the TikTok lock, it skips TikTok downloads that pass.
    - **Walk order is staleness-first**, not alphabetical: within a platform the
      users scanned longest ago (or never) go first, so a cycle — or a restart
      mid-cycle — favors whoever a previous pass didn't reach instead of starving

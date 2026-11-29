@@ -271,7 +271,7 @@ retried, never shipped broken.
 **When do dropped files get picked up?** `archiver loop` runs a background
 **ingest sweeper** every ~3 minutes (`--ingest-interval`) that walks the drop
 folders — the record folder, orphaned chat_id dirs, and local platforms —
-independent of the slow 2–4h download cycle. So a file you drop into the record
+independent of the slow per-platform download lanes. So a file you drop into the record
 folder is enqueued within minutes, then the dispatcher uploads it. (A *running*
 loop won't see this code or a changed `--ingest-interval` until it restarts.)
 

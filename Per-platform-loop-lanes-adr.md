@@ -1,6 +1,6 @@
 # ADR: Per-Platform Loop Lanes and Bot-Detection Protection
 
-Status: Accepted (owner, 2026-11-28); L1 live, L2-L4 built+tested (live at L5 restart), L5 next
+Status: Accepted (owner, 2026-11-28); L1-L5 live since archiver restart 2026-11-28 18:58 PST
 
 ## Context
 

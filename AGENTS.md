@@ -123,10 +123,9 @@ F28 [low · 1 · 2026-11-28] recorder/config.py `split_seconds`: re-warns every 
 
 ## Carryover
 
-### [Per-platform-loop-lanes-adr.md](Per-platform-loop-lanes-adr.md) - Accepted; phases L1-L5
-- **Pending:** Run `ops restart recorder` (loads capture `_terminate` group-orphan fix) only while no recording is live.
-- **Pending:** Hold `ops restart archiver` until L5 (loads L2-L4 live together).
-- **Next:** L5 (amend `Instagram-hybrid-playwright-adr.md` line 7 "every 2–4h cycle"; `tests/test_seams.py` plus selftests; `ops restart archiver`; verify per-lane heartbeat, quiet window, X pass time); new session.
+### [Per-platform-loop-lanes-adr.md](Per-platform-loop-lanes-adr.md) - Accepted; Live
+- **Watch:** First quiet pause expected 2026-11-29 01:00-01:30 local per lane; confirm `ops health` shows `quiet` rows and logs show no scans 01-08.
+- **Watch:** X pass time under lanes plus quiet window estimated 17-20h; measure first full X pass after 2026-11-28 18:58 restart.
 - **Seam:** Single mode passes no `quiet_cb`, so `ops health` renders a quiet pause as `scanning <p>/@<user>` with no quiet hint.
 - **Seam:** IG stories lane (`run_stories`) has no quiet check; harmless while sweeper is off, revisit if re-enabled.
 - **Seam:** In `single` mode with `ARCHIVER_MAX_CONCURRENT_PLATFORMS>0`, quiet sleep holds the platform semaphore (default 0 and `lanes` unaffected).
