@@ -15,9 +15,11 @@ from datetime import datetime, timedelta, timezone
 import io
 import logging
 import os
+import random
 import signal
 import sys
 import tempfile
+import threading
 import time
 import types
 from pathlib import Path
@@ -504,6 +506,296 @@ def scenario_cmd_loop() -> None:
         db.close()
 
 
+# ── G2. cmd_loop lanes ──────────────────────────────────────────────────────
+def scenario_cmd_loop_lanes() -> None:
+    tmp = Path(tempfile.mkdtemp())
+    main_db = ItemStore.open(str(tmp / "suite.db"))
+    store = PolicyStore(tmp / "config.toml")
+    lock = threading.Lock()
+    hk_event = threading.Event()
+    x_hit = threading.Event()
+    hk_calls: list = []
+    recorded_runs: list = []
+    scripts: dict[str | None, list] = {}
+    platforms: list = []
+    cookie_calls: list[bool] = []
+    uniform_calls: list[tuple] = []
+    running_calls: list = []
+    sleeping_calls: list = []
+    scan_done_calls: list = []
+    clear_calls: list = []
+
+    def _rec(bucket: list, item) -> None:
+        with lock:
+            bucket.append(item)
+
+    class _FakeArch:
+        def __init__(self, config, db):
+            self.config = config
+            self.db = db
+            self.ingest_lock = None
+
+        async def ingest_sweep(self):
+            return 0
+
+        def housekeeping(self):
+            _rec(hk_calls, True)
+            hk_event.set()
+
+    def fake_cmd_run(lane_args, config, db, **kw):
+        with lock:
+            recorded_runs.append((
+                lane_args.platform,
+                kw.get("shared_tail"),
+                db is main_db,
+                db,
+                threading.current_thread().name,
+            ))
+            seq = scripts.get(lane_args.platform)
+            if not seq:
+                raise KeyboardInterrupt()
+            item = seq.pop(0)
+        if isinstance(item, BaseException):
+            raise item
+        if callable(item):
+            return item()
+        return item
+
+    def fake_refresh_cookies(_config, db):
+        _rec(cookie_calls, db is main_db)
+
+    def fake_uniform(a, b):
+        _rec(uniform_calls, (a, b))
+        return a
+
+    def reset() -> None:
+        with lock:
+            recorded_runs.clear()
+            scripts.clear()
+            cookie_calls.clear()
+            uniform_calls.clear()
+            running_calls.clear()
+            sleeping_calls.clear()
+            scan_done_calls.clear()
+            clear_calls.clear()
+            hk_calls.clear()
+        hk_event.clear()
+        x_hit.clear()
+
+    orig_build_platforms = cli.build_platforms
+    orig_archiver = cli.Archiver
+    orig_cmd_run = cli.cmd_run
+    orig_refresh_cookies = cookies.maybe_refresh_instagram_cookies
+    orig_sleep = time.sleep
+    orig_uniform = random.uniform
+    orig_write_running = loop_state.write_running
+    orig_write_sleeping = loop_state.write_sleeping
+    orig_scan_done = loop_state.scan_done
+    orig_clear = loop_state.clear
+
+    before_sigint = signal.getsignal(signal.SIGINT)
+    before_handlers = len(logging.getLogger("archiver.loop").handlers)
+
+    def check_loop_cleanup(label: str) -> None:
+        check(signal.getsignal(signal.SIGINT) is before_sigint,
+              f"cmd_loop lanes: SIGINT handler restored ({label})")
+        check(len(logging.getLogger("archiver.loop").handlers) == before_handlers,
+              f"cmd_loop lanes: loop logger handlers restored ({label})")
+
+    try:
+        cli.build_platforms = lambda _cfg: list(platforms)
+        cli.Archiver = _FakeArch
+        cli.cmd_run = fake_cmd_run
+        cookies.maybe_refresh_instagram_cookies = fake_refresh_cookies
+        time.sleep = lambda *a, **k: None
+        random.uniform = fake_uniform
+        loop_state.write_running = lambda *a, **kw: _rec(running_calls, (a, kw))
+        loop_state.write_sleeping = lambda *a, **kw: _rec(sleeping_calls, (a, kw))
+        loop_state.scan_done = lambda *a, **kw: _rec(scan_done_calls, (a, kw))
+        loop_state.clear = lambda *a, **kw: _rec(clear_calls, (a, kw))
+
+        config = types.SimpleNamespace(
+            log_file=str(tmp / "logs" / "archiver.log"),
+            db_path=str(tmp / "suite.db"),
+            instagram=None,
+            policy_store=store,
+            output_dir=str(tmp / "archive"),
+            loop_mode="lanes",
+        )
+        base = dict(min_sleep=1, max_sleep=2, max_fails=1, platform=None,
+                    user=None, ingest_interval=60)
+
+        # 1. One lane per fetching platform
+        reset()
+        config.instagram = None
+        config.loop_mode = "lanes"
+        platforms[:] = [
+            types.SimpleNamespace(name="x", fetches=True),
+            types.SimpleNamespace(name="tiktok", fetches=True),
+            types.SimpleNamespace(name="pics", fetches=False),
+        ]
+        scripts.update({"x": [0, 1], "tiktok": [0, 0, 1]})
+        args = types.SimpleNamespace(**base)
+        rc = cli.cmd_loop(args, config, main_db)
+        x_runs = [r for r in recorded_runs if r[0] == "x"]
+        tt_runs = [r for r in recorded_runs if r[0] == "tiktok"]
+        pics_runs = [r for r in recorded_runs if r[0] == "pics"]
+        check(rc == 1, "cmd_loop lanes: all lanes bail returns 1")
+        check(len(x_runs) == 2 and len(tt_runs) == 3 and len(pics_runs) == 0,
+              "cmd_loop lanes: one lane per fetching platform")
+        check(all(r[1] is False and r[2] is False for r in recorded_runs),
+              "cmd_loop lanes: shared_tail=False and distinct db from main_db")
+        check(all(rx[3] is not rt[3] for rx in x_runs for rt in tt_runs),
+              "cmd_loop lanes: x and tiktok use different DB instances")
+        check(all(r[4] == "lane-x" for r in x_runs)
+              and all(r[4] == "lane-tiktok" for r in tt_runs),
+              "cmd_loop lanes: thread names match lane-<platform>")
+        check(args.platform is None, "cmd_loop lanes: caller args.platform unchanged")
+        check(bool(running_calls)
+              and all(kw.get("platform") is not None for _a, kw in running_calls),
+              "cmd_loop lanes: write_running never called with platform=None")
+        check(len(clear_calls) > 0, "cmd_loop lanes: clear called on exit")
+        check_loop_cleanup("one lane per fetching platform")
+
+        # 2. Failure isolation
+        reset()
+        platforms[:] = [
+            types.SimpleNamespace(name="x", fetches=True),
+            types.SimpleNamespace(name="tiktok", fetches=True),
+        ]
+        scripts.update({"x": [1], "tiktok": [0, 0, 0, 0, 1]})
+        args = types.SimpleNamespace(**base)
+        rc = cli.cmd_loop(args, config, main_db)
+        check(rc == 1, "cmd_loop lanes: failure isolation exits 1")
+        check(sum(1 for r in recorded_runs if r[0] == "x") == 1
+              and sum(1 for r in recorded_runs if r[0] == "tiktok") == 5,
+              "cmd_loop lanes: tiktok keeps running after x bails")
+        check_loop_cleanup("failure isolation")
+
+        # 3. Stop request ends all lanes with rc 0
+        reset()
+
+        def _stop_x() -> int:
+            x_hit.set()
+            raise KeyboardInterrupt()
+
+        def _wait_tt() -> int:
+            x_hit.wait(10)
+            threading.Event().wait(0.005)
+            return 0
+
+        scripts.update({"x": [_stop_x], "tiktok": [_wait_tt] * 1000})
+        args = types.SimpleNamespace(**base)
+        rc = cli.cmd_loop(args, config, main_db)
+        tt_count = sum(1 for r in recorded_runs if r[0] == "tiktok")
+        check(rc == 0, "cmd_loop lanes: stop request exits with rc 0")
+        check(tt_count < 1000,
+              "cmd_loop lanes: tiktok stops early on shared stop flag")
+        check_loop_cleanup("stop request")
+
+        # 4. --platform filter
+        reset()
+        scripts.update({"tiktok": [1]})
+        args = types.SimpleNamespace(**{**base, "platform": "tiktok"})
+        rc = cli.cmd_loop(args, config, main_db)
+        check(rc == 1 and len(recorded_runs) == 1
+              and all(r[0] == "tiktok" for r in recorded_runs),
+              "cmd_loop lanes: --platform filter runs only tiktok")
+        check({r[4] for r in recorded_runs} == {"lane-tiktok"},
+              "cmd_loop lanes: --platform filter spawns single lane-tiktok thread")
+        check_loop_cleanup("platform filter")
+
+        # 5. Instagram lane: own interval and cookie refresh on its own DB
+        reset()
+        platforms[:] = [
+            types.SimpleNamespace(name="x", fetches=True),
+            types.SimpleNamespace(name="instagram", fetches=True),
+        ]
+        config.instagram = types.SimpleNamespace(lane_interval=1000.0,
+                                               stories_interval=0.0)
+        scripts.update({"x": [0, 1], "instagram": [0, 1]})
+        args = types.SimpleNamespace(**base)
+        rc = cli.cmd_loop(args, config, main_db)
+        ig_runs = [r for r in recorded_runs if r[0] == "instagram"]
+        check(rc == 1, "cmd_loop lanes: instagram lane exits 1 after bail")
+        check((900.0, 1100.0) in uniform_calls and (1, 2) in uniform_calls,
+              "cmd_loop lanes: instagram uses lane_interval while x uses min/max")
+        check(len(cookie_calls) >= 1 and not any(cookie_calls)
+              and len(cookie_calls) == len(ig_runs),
+              "cmd_loop lanes: cookie refresh runs only on instagram lane DB")
+        check_loop_cleanup("instagram lane")
+
+        # 6. Hourly housekeeping runs in lanes mode
+        reset()
+        config.instagram = None
+        platforms[:] = [types.SimpleNamespace(name="x", fetches=True)]
+
+        def _wait_hk() -> int:
+            hk_event.wait(15)
+            return 1
+
+        scripts.update({"x": [_wait_hk]})
+        args = types.SimpleNamespace(**base)
+        rc = cli.cmd_loop(args, config, main_db)
+        check(rc == 1 and len(hk_calls) >= 1,
+              "cmd_loop lanes: hourly housekeeping runs in lanes mode")
+        check_loop_cleanup("lanes housekeeping")
+
+        # 7. Rollback: loop_mode="single"
+        reset()
+        config.loop_mode = "single"
+        platforms[:] = [
+            types.SimpleNamespace(name="x", fetches=True),
+            types.SimpleNamespace(name="tiktok", fetches=True),
+        ]
+        scripts.update({None: [0, 1]})
+        args = types.SimpleNamespace(**base)
+        rc = cli.cmd_loop(args, config, main_db)
+        check(rc == 1 and len(recorded_runs) == 2,
+              "cmd_loop lanes: single mode rollback runs 2 cycles")
+        check(all(r[0] is None and r[1] is True and r[2] is True
+                  and r[4] == "MainThread" for r in recorded_runs),
+              "cmd_loop lanes: single mode runs on MainThread with main_db")
+        check(len(hk_calls) == 0,
+              "cmd_loop lanes: single mode does not run sweeper housekeeping")
+        check_loop_cleanup("rollback single")
+
+        # 8. Lanes need the ingest sweeper
+        reset()
+        config.loop_mode = "lanes"
+        scripts.update({None: [1]})
+        args = types.SimpleNamespace(**{**base, "ingest_interval": 0})
+        rc = cli.cmd_loop(args, config, main_db)
+        check(rc == 1 and len(recorded_runs) == 1
+              and recorded_runs[0][0] is None and recorded_runs[0][1] is True,
+              "cmd_loop lanes: ingest_interval=0 falls back to single mode")
+        check_loop_cleanup("requires ingest sweeper")
+
+        # 9. No fetching platform falls back to single
+        reset()
+        config.loop_mode = "lanes"
+        platforms[:] = [types.SimpleNamespace(name="pics", fetches=False)]
+        scripts.update({None: [1]})
+        args = types.SimpleNamespace(**base)
+        rc = cli.cmd_loop(args, config, main_db)
+        check(rc == 1 and len(recorded_runs) == 1
+              and recorded_runs[0][0] is None and recorded_runs[0][1] is True,
+              "cmd_loop lanes: no fetching platform falls back to single mode")
+        check_loop_cleanup("no fetching platform fallback")
+    finally:
+        cli.build_platforms = orig_build_platforms
+        cli.Archiver = orig_archiver
+        cli.cmd_run = orig_cmd_run
+        cookies.maybe_refresh_instagram_cookies = orig_refresh_cookies
+        time.sleep = orig_sleep
+        random.uniform = orig_uniform
+        loop_state.write_running = orig_write_running
+        loop_state.write_sleeping = orig_write_sleeping
+        loop_state.scan_done = orig_scan_done
+        loop_state.clear = orig_clear
+        main_db.close()
+
+
 # ── H. cmd_config ───────────────────────────────────────────────────────────
 def scenario_cmd_config() -> None:
     tmp = Path(tempfile.mkdtemp())
@@ -861,6 +1153,7 @@ def main() -> int:
         scenario_cmd_run()
         scenario_cmd_stories()
         scenario_cmd_loop()
+        scenario_cmd_loop_lanes()
         scenario_cmd_config()
         scenario_cmd_migrate()
         scenario_cmd_cookies_seed()

@@ -93,9 +93,11 @@ Defaults favor **safety over speed** — loosen them only once an account is hea
 `firefox:windows` to also pin the OS token. If you switch the cookie source to
 Chrome, set `*_BROWSER=chrome` in the same change.
 
-**Concurrency.** The three platforms download **concurrently**, each at its own
-pace, so slow Instagram no longer blocks X/TikTok. `ARCHIVER_MAX_CONCURRENT_PLATFORMS`
-caps it (`0`/unset = all; `1` = fully sequential, a rollback switch).
+**Concurrency.** Each platform runs in its own loop lane on its own cadence
+(no waiting on the slowest): Instagram uses `INSTAGRAM_LANE_INTERVAL` (default
+`3600` s, ±10% jitter), while X and TikTok use `--min`/`--max`. Set
+`ARCHIVER_LOOP_MODE=single` to roll back to single-loop sweeps;
+`ARCHIVER_MAX_CONCURRENT_PLATFORMS` caps concurrency only in `single` mode.
 
 ## Scan order & priority users
 
@@ -147,7 +149,7 @@ automatically and handled here instead.
 
 | `.env` key | Default | What it does |
 |---|---|---|
-| `INSTAGRAM_STORIES_INTERVAL` | `10800` (3h) | Seconds between story sweeps in `archiver start`. `0` disables the lane |
+| `INSTAGRAM_STORIES_INTERVAL` | `0` (off) | Seconds between story sweeps in `archiver start`; `0` disables the lane (e.g. `10800` for 3h) |
 | `INSTAGRAM_STORIES_USER_GAP_MIN`/`_MAX` | `20`/`60` | Shorter between-user gap for the story sweep (per-request pacing stays cautious) |
 
 ```bash

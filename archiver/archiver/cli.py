@@ -809,7 +809,7 @@ def cmd_backfill(args, config: Config, db: ItemStore) -> int:
 
 
 def cmd_run(args, config: Config, db: ItemStore, *, phase_cb=None,
-            done_cb=None, ingest_lock=None) -> int:
+            done_cb=None, ingest_lock=None, shared_tail: bool = True) -> int:
     user_filter = args.user.lstrip("@") if args.user else None
 
     if getattr(args, "full_history", False):
@@ -840,6 +840,7 @@ def cmd_run(args, config: Config, db: ItemStore, *, phase_cb=None,
         user_filter     = user_filter,
         on_user         = phase_cb,
         on_platform_done = done_cb,
+        shared_tail     = shared_tail,
     ))
 
     log.info("")
@@ -1904,7 +1905,12 @@ def cmd_migrate(args, config: Config, db: ItemStore) -> int:
 
 # ── loop ─────────────────────────────────────────────────────────────────────
 
+# Lanes mode: ingest sweeper runs Archiver.housekeeping() this often.
+_LANE_HOUSEKEEPING_S = 3600.0
+
+
 def cmd_loop(args, config: Config, db: ItemStore) -> int:
+    import copy
     import random
     import signal
     import threading
@@ -1945,9 +1951,6 @@ def cmd_loop(args, config: Config, db: ItemStore) -> int:
     prev_handler = signal.signal(signal.SIGINT, _on_sigint)
 
     started_at = datetime.now(timezone.utc)
-    run_n = 0
-    consecutive_fails = 0
-    total_failures = 0
 
     loop_logger.info("════════════════════════════════════════════════════════════")
     loop_logger.info("archiver loop started")
@@ -1975,6 +1978,25 @@ def cmd_loop(args, config: Config, db: ItemStore) -> int:
     if ingest_interval and ingest_interval > 0:
         ingest_interval = max(30.0, ingest_interval)
 
+    mode = getattr(config, "loop_mode", "lanes")
+    lanes: list[str] = []
+    if mode == "lanes" and (not ingest_interval or ingest_interval <= 0):
+        loop_logger.warning(
+            "lanes mode needs the ingest sweeper (--ingest-interval 0) — "
+            "running single mode")
+        mode = "single"
+    if mode == "lanes":
+        lanes = [
+            p.name for p in build_platforms(config)
+            if p.fetches and (not args.platform or p.name == args.platform)
+        ]
+        if not lanes:
+            loop_logger.info(
+                "no fetching platform to run as a lane — running single mode")
+            mode = "single"
+
+    if ingest_interval and ingest_interval > 0:
+
         def _ingest_sweeper():
             try:
                 sweep_db = ItemStore.open(config.db_path)
@@ -1989,6 +2011,7 @@ def cmd_loop(args, config: Config, db: ItemStore) -> int:
                              "(record folder + orphaned + local platforms)",
                              ingest_interval)
             first = True
+            last_hk = None
             try:
                 while not sweeper_stop.is_set():
                     # Short first delay so startup contends less with run #1;
@@ -2005,6 +2028,18 @@ def cmd_loop(args, config: Config, db: ItemStore) -> int:
                         loop_logger.warning(
                             "ingest-sweeper: sweep failed (%s) — continuing",
                             e, exc_info=True)
+                    if mode == "lanes" and (
+                        last_hk is None
+                        or time.monotonic() - last_hk >= _LANE_HOUSEKEEPING_S
+                    ):
+                        try:
+                            sweep_arch.housekeeping()
+                        except Exception as e:
+                            loop_logger.warning(
+                                "ingest-sweeper: housekeeping failed (%s) — "
+                                "continuing",
+                                e, exc_info=True)
+                        last_hk = time.monotonic()
             finally:
                 try:
                     sweep_db.close()
@@ -2085,72 +2120,182 @@ def cmd_loop(args, config: Config, db: ItemStore) -> int:
     elif _ig_cfg:
         loop_logger.info("stories-sweeper disabled "
                          "(INSTAGRAM_STORIES_INTERVAL=0)")
+    loop_logger.info(
+        "  loop mode: %s%s",
+        mode,
+        " (" + ", ".join(lanes) + ")" if mode == "lanes" else "",
+    )
     loop_logger.info("════════════════════════════════════════════════════════════")
+
+    totals = {"runs": 0, "failures": 0}
+    totals_lock = threading.Lock()
+    hb_lock = threading.Lock()
+    running: set[str] = set()
+    wake_at: dict[str, float] = {}
+
+    def _loop_lane(lane_args, lane_db, lane: str | None) -> int:
+        run_n = 0
+        consecutive_fails = 0
+        tag = f"[{lane}] " if lane else ""
+        lane_rc = 0
+
+        def _hb_start(n: int) -> None:
+            if lane is None:
+                loop_state.write_running(n)
+                return
+            with hb_lock:
+                running.add(lane)
+                wake_at.pop(lane, None)
+                loop_state.write_running(n, platform=lane, user=None)
+
+        def _hb_sleep(n: int, wake_epoch: float) -> None:
+            if lane is None:
+                loop_state.write_sleeping(n, wake_epoch)
+                return
+            with hb_lock:
+                running.discard(lane)
+                wake_at[lane] = wake_epoch
+                loop_state.scan_done(n, lane)
+                if not running:
+                    loop_state.write_sleeping(n, min(wake_at.values()))
+
+        def _hb_exit() -> None:
+            if lane is None:
+                return
+            with hb_lock:
+                running.discard(lane)
+                wake_at.pop(lane, None)
+
+        try:
+            while not stop_requested[0]:
+                run_n += 1
+                with totals_lock:
+                    totals["runs"] += 1
+                run_start = time.monotonic()
+                loop_logger.info(
+                    "%s── run #%d starting ────────────────────────────────",
+                    tag, run_n)
+                _hb_start(run_n)
+
+                try:
+                    if not lane_args.platform or lane_args.platform == "instagram":
+                        from . import cookies
+                        cookies.maybe_refresh_instagram_cookies(config, lane_db)
+                    rc = cmd_run(
+                        lane_args, config, lane_db, ingest_lock=ingest_lock,
+                        phase_cb=(
+                            lambda p, u, _n=run_n:
+                                loop_state.write_running(_n, platform=p, user=u)),
+                        done_cb=(lambda p, _n=run_n:
+                                 loop_state.scan_done(_n, p)),
+                        shared_tail=(lane is None),
+                    )
+                except KeyboardInterrupt:
+                    stop_requested[0] = True
+                    loop_logger.warning(
+                        "%srun #%d interrupted by user", tag, run_n)
+                    break
+                except Exception as e:
+                    loop_logger.error(
+                        "%srun #%d crashed: %s: %s",
+                        tag, run_n, type(e).__name__, e, exc_info=True)
+                    rc = 1
+
+                duration = time.monotonic() - run_start
+
+                if rc == 0:
+                    if consecutive_fails > 0:
+                        loop_logger.info(
+                            "%srun #%d ✓ ok (%.1fs) — recovered from %d failures",
+                            tag, run_n, duration, consecutive_fails)
+                    else:
+                        loop_logger.info(
+                            "%srun #%d ✓ ok (%.1fs)", tag, run_n, duration)
+                    consecutive_fails = 0
+                else:
+                    consecutive_fails += 1
+                    with totals_lock:
+                        totals["failures"] += 1
+                        total_failures = totals["failures"]
+                    loop_logger.warning(
+                        "%srun #%d ✗ failed (rc=%d, %.1fs) — consecutive=%d/%d, total=%d",
+                        tag, run_n, rc, duration, consecutive_fails,
+                        args.max_fails, total_failures,
+                    )
+                    if consecutive_fails >= args.max_fails:
+                        loop_logger.error(
+                            "%sBAILING: %d consecutive failures hit the limit.",
+                            tag, consecutive_fails)
+                        lane_rc = 1
+                        break
+
+                if stop_requested[0]:
+                    break
+
+                if lane == "instagram" and config.instagram:
+                    base = config.instagram.lane_interval
+                    sleep_secs = random.uniform(0.9 * base, 1.1 * base)
+                else:
+                    sleep_secs = random.uniform(args.min_sleep, args.max_sleep)
+                wake_dt = datetime.now(timezone.utc) + timedelta(seconds=sleep_secs)
+                loop_logger.info(
+                    "%ssleeping %.0f sec (%.2f h) — next run at %s UTC",
+                    tag, sleep_secs, sleep_secs / 3600,
+                    wake_dt.strftime("%Y-%m-%d %H:%M:%S"))
+                _hb_sleep(run_n, time.time() + sleep_secs)
+
+                slept = 0.0
+                while slept < sleep_secs and not stop_requested[0]:
+                    chunk = min(1.0, sleep_secs - slept)
+                    time.sleep(chunk)
+                    slept += chunk
+        finally:
+            _hb_exit()
+
+        return lane_rc
 
     exit_code = 0
 
     try:
-        while not stop_requested[0]:
-            run_n += 1
-            run_start = time.monotonic()
-            loop_logger.info("── run #%d starting ────────────────────────────────", run_n)
-            loop_state.write_running(run_n)
-
-            try:
-                if not args.platform or args.platform == "instagram":
-                    from . import cookies
-                    cookies.maybe_refresh_instagram_cookies(config, db)
-                rc = cmd_run(args, config, db, ingest_lock=ingest_lock, phase_cb=(
-                    lambda p, u, _n=run_n:
-                        loop_state.write_running(_n, platform=p, user=u)),
-                    done_cb=(lambda p, _n=run_n:
-                             loop_state.scan_done(_n, p)))
-            except KeyboardInterrupt:
-                stop_requested[0] = True
-                loop_logger.warning("run #%d interrupted by user", run_n)
-                break
-            except Exception as e:
-                loop_logger.error("run #%d crashed: %s: %s",
-                                  run_n, type(e).__name__, e, exc_info=True)
+        if mode == "single":
+            exit_code = _loop_lane(args, db, None)
+        else:
+            def _run_lane(p: str) -> None:
+                try:
+                    lane_db = ItemStore.open(config.db_path)
+                except Exception as e:
+                    loop_logger.error(
+                        "[%s] lane: cannot open DB (%s) — lane stopped", p, e)
+                    return
+                loop_logger.info("[%s] lane started", p)
                 rc = 1
+                try:
+                    lane_args = copy.copy(args)
+                    lane_args.platform = p
+                    rc = _loop_lane(lane_args, lane_db, p)
+                except Exception as e:
+                    loop_logger.error(
+                        "[%s] lane crashed: %s: %s",
+                        p, type(e).__name__, e, exc_info=True)
+                    rc = 1
+                finally:
+                    try:
+                        lane_db.close()
+                    except Exception:
+                        pass
+                    loop_logger.info("[%s] lane stopped (rc=%d)", p, rc)
 
-            duration = time.monotonic() - run_start
-
-            if rc == 0:
-                if consecutive_fails > 0:
-                    loop_logger.info("run #%d ✓ ok (%.1fs) — recovered from %d failures",
-                                     run_n, duration, consecutive_fails)
-                else:
-                    loop_logger.info("run #%d ✓ ok (%.1fs)", run_n, duration)
-                consecutive_fails = 0
-            else:
-                consecutive_fails += 1
-                total_failures += 1
-                loop_logger.warning(
-                    "run #%d ✗ failed (rc=%d, %.1fs) — consecutive=%d/%d, total=%d",
-                    run_n, rc, duration, consecutive_fails, args.max_fails, total_failures,
-                )
-                if consecutive_fails >= args.max_fails:
-                    loop_logger.error("BAILING: %d consecutive failures hit the limit.",
-                                      consecutive_fails)
-                    exit_code = 1
-                    break
-
-            if stop_requested[0]:
-                break
-
-            sleep_secs = random.uniform(args.min_sleep, args.max_sleep)
-            wake_at = datetime.now(timezone.utc) + timedelta(seconds=sleep_secs)
-            loop_logger.info("sleeping %.0f sec (%.2f h) — next run at %s UTC",
-                             sleep_secs, sleep_secs / 3600,
-                             wake_at.strftime("%Y-%m-%d %H:%M:%S"))
-            loop_state.write_sleeping(run_n, time.time() + sleep_secs)
-
-            slept = 0.0
-            while slept < sleep_secs and not stop_requested[0]:
-                chunk = min(1.0, sleep_secs - slept)
-                time.sleep(chunk)
-                slept += chunk
+            lane_threads = [
+                threading.Thread(
+                    target=_run_lane, args=(p,), name=f"lane-{p}", daemon=True)
+                for p in lanes
+            ]
+            for t in lane_threads:
+                t.start()
+            while any(t.is_alive() for t in lane_threads):
+                for t in lane_threads:
+                    t.join(timeout=1.0)
+            exit_code = 0 if stop_requested[0] else 1
 
     finally:
         signal.signal(signal.SIGINT, prev_handler)
@@ -2163,10 +2308,13 @@ def cmd_loop(args, config: Config, db: ItemStore) -> int:
         loop_state.clear()   # a stopped loop must not read back as 'sleeping'
         ended_at = datetime.now(timezone.utc)
         uptime = ended_at - started_at
+        with totals_lock:
+            total_runs = totals["runs"]
+            total_failures = totals["failures"]
         loop_logger.info("════════════════════════════════════════════════════════════")
         loop_logger.info("archiver loop stopped")
         loop_logger.info("  uptime:           %s", _fmt_duration(uptime))
-        loop_logger.info("  runs completed:   %d", run_n)
+        loop_logger.info("  runs completed:   %d", total_runs)
         loop_logger.info("  total failures:   %d", total_failures)
         loop_logger.info("  ended:            %s UTC",
                          ended_at.strftime("%Y-%m-%d %H:%M:%S"))

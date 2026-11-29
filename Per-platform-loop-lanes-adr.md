@@ -1,6 +1,6 @@
 # ADR: Per-Platform Loop Lanes and Bot-Detection Protection
 
-Status: Accepted (owner, 2026-11-28); L1 live, L2 built+tested (live at L5 restart), L3 next
+Status: Accepted (owner, 2026-11-28); L1 live, L2 and L3 built+tested (live at L5 restart), L4 next
 
 ## Context
 
@@ -37,6 +37,8 @@ Status: Accepted (owner, 2026-11-28); L1 live, L2 built+tested (live at L5 resta
 - **Heartbeat (`archiver/archiver/loop_state.py`):** Add `lanes` map `{platform: {phase, run_n, user, since, wake_at}}`; top-level `phase` is `running` if any runs, else `sleeping` (earliest `wake_at`).
 - **Active state & health:** Lane sleep clears only its own `_active` entry; `ops health` (`ops/ops/health.py:1037`) shows lane rows when `lanes` exists, keeping single-mode display unchanged.
 - **Gallery-dl lock:** `_GDL_LOCK` still serializes gallery-dl critical sections across X and Instagram unchanged.
+- **Lane set:** `ARCHIVER_LOOP_MODE=lanes|single` (default `lanes`, unknown warns); `lane-<platform>` per `fetches` platform (download-disabled included); `single` fallback when `--ingest-interval 0` or no `--platform` match.
+- **Interim heartbeat (L3):** Lanes write only their own `scans` entry (`write_running(platform=lane)`, `scan_done`); `write_sleeping` runs only when all lanes sleep (earliest wake); never `platform=None`.
 - **X1 (logger attachment):** Attach `_ExtractorErrorDetector` to extractor category logger (`twitter`, `instagram`) in addition to `gallery_dl`.
 - **X2 (gone retirement):** Add "user is suspended" to `ACCOUNT_GONE_SIGNALS`; retire X "could not be found" after 3 consecutive passes with not-found and 0 new files.
 - **X2 (strikes & guard):** Persist `x_notfound:<user>` in `suite.db` `metadata` (`meta_get`/`meta_set`, reset when found); 5 consecutive not-founds in one run (`_SESSION_DEATH_THRESHOLD`) raise `AuthError`.
@@ -73,6 +75,7 @@ Status: Accepted (owner, 2026-11-28); L1 live, L2 built+tested (live at L5 resta
 - X account is age-verified; "User is age-restricted" (reason "Suspended") is not treated as gone (owner, 2026-11-28).
 - Quiet window `01-08` local, chosen purely to counter bot detection by mimicking human sleep; network speed is not a factor (owner, 2026-11-28).
 - Defaults approved: lanes on by default, Instagram hourly tick, X 3-strike not-found retirement (owner, 2026-11-28).
+- Interim L3 heartbeat until L4: lanes update only their own `scans` entry, `write_sleeping` requires all lanes sleeping (earliest wake), never `platform=None` (owner, 2026-11-28).
 
 ## Gaps closed
 
@@ -92,7 +95,7 @@ Status: Accepted (owner, 2026-11-28); L1 live, L2 built+tested (live at L5 resta
 ## Non-goals
 
 - Changing X pacing (`user_gap`, `sleep_request`); it protects an X login that cannot auto-refresh.
-- Bot command changes; `ops bot` text not yet grepped for single-run wording (unverified, checked in L3).
+- Bot command changes; `ops bot` reads no archiver loop heartbeat.
 - macOS `launchd` branch behaviour beyond keeping it parallel.
 - Recorder TikTok live checks stay 24/7; live capture must start anytime.
 - Matching X cookie source browser to the Firefox fingerprint (source browser unknown, unverified).
@@ -102,7 +105,7 @@ Status: Accepted (owner, 2026-11-28); L1 live, L2 built+tested (live at L5 resta
 - **L1:** X1-X3 in `archiver/archiver/platforms.py`, `core/core/account_gone.py`, `archiver/archiver/orchestrator.py` plus selftests; independent of lanes, ships first.
 - **L2:** Q1 quiet window in `archiver/archiver/config.py` (`Pacing`) and `orchestrator.py` (`_scan`) plus selftest; works in single mode too.
 - **L3:** Lane runner, loop mode switch, shared-tail split, housekeeping in `archiver/archiver/cli.py` and `orchestrator.py` plus `_selftest_cli.py` lane and rollback cases.
-- **L4:** Heartbeat `lanes` map with `quiet_until` (`loop_state.py`) plus `ops health` rows; grep `ops bot` status text for single-run wording.
+- **L4:** Heartbeat `lanes` map with `quiet_until` plus `ops health` lane rows, including a per-lane `run #` tag.
 - **L5:** Amend `Instagram-hybrid-playwright-adr.md` line 7 ("every 2–4h cycle"); `tests/test_seams.py` plus selftests; `ops restart archiver`; verify per-lane heartbeat, quiet window and X pass time.
 
 ## Rollback

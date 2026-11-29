@@ -223,7 +223,8 @@ class Archiver:
                   platform_filter: str | None = None,
                   user_filter:     str | None = None,
                   on_user=None,
-                  on_platform_done=None) -> dict[str, dict]:
+                  on_platform_done=None,
+                  shared_tail: bool = True) -> dict[str, dict]:
         """Run a full cycle. Returns per-(platform, user) results.
 
         on_user(platform_name, username) — optional progress hook called as each
@@ -232,7 +233,13 @@ class Archiver:
         on_platform_done(platform_name) — optional hook called once a platform
         finishes ALL its users, so the supervisor can drop it from the set of
         concurrently-scanning platforms (a finished platform must stop reading
-        as 'still scanning' while slower ones in the same run keep going)."""
+        as 'still scanning' while slower ones in the same run keep going).
+
+        shared_tail=False (loop lanes) skips the whole-archive steps — unsorted
+        sort, non-fetching reconcile, orphaned ingest, hash backfill, pending
+        deletions — which the loop's ingest sweeper runs instead (ingest_sweep
+        every tick, housekeeping() hourly); the per-lane steps (post-run
+        reconcile when reconcile_after_run, banned report) still run."""
         if not self._verify_output_dir():
             return {
                 "preflight": {
@@ -245,7 +252,8 @@ class Archiver:
         # Filesystem normalization FIRST: move output_dir/unsorted/ files into
         # their <platform>/<username>/ home so the fetch/reconcile/ingest phases
         # below see them in place (policy-gated, default off).
-        self._maybe_sort_unsorted()
+        if shared_tail:
+            self._maybe_sort_unsorted()
         platforms = build_platforms(self.config)
         # Full platform-name set (before any --platform filter) so the orphaned
         # ingest pass knows which top-level dirs are platforms vs chat_id folders.
@@ -278,7 +286,7 @@ class Archiver:
                 # Post-run sweep reconciles+uploads EVERY enabled platform
                 # (download-disabled ones included), so they're covered here.
                 await self._reconcile_after_run(platforms, user_filter)
-            else:
+            elif shared_tail:
                 # No global sweep — but non-fetching platforms (DOWNLOAD_ENABLED=
                 # false, or any LocalPlatform) must STILL be reconciled+uploaded
                 # (that's their whole point), so do just those. This path also
@@ -287,9 +295,11 @@ class Archiver:
                 for platform in platforms:
                     if not self._fetches(platform):
                         await self._reconcile_one_platform(platform, user_filter)
-            self._maybe_ingest_orphaned(known_platform_names)
-        self._maybe_backfill_hashes()
-        self._process_pending_deletions()
+            if shared_tail:
+                self._maybe_ingest_orphaned(known_platform_names)
+        if shared_tail:
+            self._maybe_backfill_hashes()
+            self._process_pending_deletions()
         # NOTE: failed-queue maintenance (delete missing-file tombstones +
         # auto_retry_failed re-queue) lives in the DISPATCHER's housekeeping
         # (dispatcher.drain), not here — the dispatcher owns the upload queue,
@@ -370,6 +380,18 @@ class Archiver:
             except Exception:                    # pragma: no cover — defensive
                 log.exception("ingest-sweep: empty-folder prune failed")
         return inserted
+
+    def housekeeping(self) -> None:
+        """Run whole-archive housekeeping for lanes mode.
+
+        Lanes-mode home of the whole-archive steps run() skips with
+        shared_tail=False, called hourly by the loop's ingest-sweeper thread."""
+        if not self._verify_output_dir():
+            return
+        with self.ingest_lock:
+            self._maybe_sort_unsorted()
+            self._maybe_backfill_hashes()
+            self._process_pending_deletions()
 
     async def run_stories(self, user_filter: str | None = None,
                           on_user=None) -> dict[str, dict]:

@@ -87,6 +87,17 @@ def _opti(key: str, default: int) -> int:
         return default
 
 
+def _opt_loop_mode() -> str:
+    raw = _opt("ARCHIVER_LOOP_MODE", "")
+    val = raw.strip().lower()
+    if not val:
+        return "lanes"
+    if val in ("lanes", "single"):
+        return val
+    log.warning("config: ARCHIVER_LOOP_MODE=%r unknown — using 'lanes'", raw)
+    return "lanes"
+
+
 def _opt_hours(key: str, default: tuple[int, int] | None) -> tuple[int, int] | None:
     """Optional `HH-HH` local quiet-hours window. Unset falls back to
     `default`; an explicit blank value disables the window (returns None)."""
@@ -368,6 +379,8 @@ class InstagramConfig:
     download_mode:        str = "hybrid"
     daily_min:            int = 2
     daily_max:            int = 3
+    # Seconds between Instagram lane ticks in lanes mode (±10% jitter applied by the loop).
+    lane_interval:        float = 3600.0
 
     _ALLOWED_INCLUDE = frozenset({
         "posts", "reels", "stories", "highlights", "tagged", "channel",
@@ -413,6 +426,7 @@ class InstagramConfig:
             download_mode        = download_mode,
             daily_min            = daily_min,
             daily_max            = daily_max,
+            lane_interval        = _optf("INSTAGRAM_LANE_INTERVAL", 3600.0),
         )
 
 
@@ -448,6 +462,10 @@ class Config:
     # connection and pace. 0 = all at once (default); 1 = fully sequential (the
     # pre-concurrency behavior, a rollback switch). See orchestrator._run_platforms.
     max_concurrent_platforms: int = 0
+    # lanes = one loop thread per fetching platform, no cross-platform barrier;
+    # single = one combined run per cycle (pre-lanes behavior, rollback switch).
+    # See cli.cmd_loop.
+    loop_mode: str = "lanes"
 
     auth_failure_threshold: int = 3
 
@@ -544,6 +562,7 @@ class Config:
             sleep_min         = float(_opt("SLEEP_MIN", "3")),
             sleep_max         = float(_opt("SLEEP_MAX", "8")),
             max_concurrent_platforms = _opti("ARCHIVER_MAX_CONCURRENT_PLATFORMS", 0),
+            loop_mode = _opt_loop_mode(),
             scan_jitter_s     = _optf("ARCHIVER_SCAN_JITTER_S", 21600.0),
             priority_reinject_users   = _opti("ARCHIVER_PRIORITY_REINJECT_USERS", 8),
             priority_reinject_seconds = _optf("ARCHIVER_PRIORITY_REINJECT_S", 1800.0),

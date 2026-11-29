@@ -124,10 +124,12 @@ F28 [low · 1 · 2026-11-28] recorder/config.py `split_seconds`: re-warns every 
 ## Carryover
 
 ### [Per-platform-loop-lanes-adr.md](Per-platform-loop-lanes-adr.md) - Accepted; phases L1-L5
-- **Pending:** Run `ops restart recorder` (loads capture `_terminate` group-orphan fix) and `ops restart archiver` (loads L2 quiet window) only while no recording is live.
-- **Next:** L3 (lane runner, loop mode switch, shared-tail split, housekeeping in `cli.py`/`orchestrator.py`, `_selftest_cli.py` lane and rollback cases); new session.
+- **Pending:** Run `ops restart recorder` (loads capture `_terminate` group-orphan fix) only while no recording is live.
+- **Pending:** Hold `ops restart archiver` until L5; restarting earlier loads L2 and L3 (lanes) before L4 health rows.
+- **Next:** L4 (heartbeat `lanes` map with `quiet_until`, `ops health` lane rows with per-lane `run #` tag); new session.
 - **Seam:** IG stories lane (`run_stories`) has no quiet check; harmless while sweeper is off, revisit if re-enabled.
-- **Seam:** With `ARCHIVER_MAX_CONCURRENT_PLATFORMS>0`, quiet sleep holds the platform semaphore (default 0, unaffected).
+- **Seam:** In `single` mode with `ARCHIVER_MAX_CONCURRENT_PLATFORMS>0`, quiet sleep holds the platform semaphore (default 0 and `lanes` unaffected).
+- **Seam:** `maybe_refresh_instagram_cookies` runs each Instagram lane tick (hourly), rolling `should_refresh_cookies` more often in the 12-48h window (skipped in hybrid mode, live default).
 
 Last audit: 2026-11-28 wrap-up (audited through `db1da35`; 3 new findings).
 
