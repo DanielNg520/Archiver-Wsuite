@@ -550,6 +550,53 @@ def test_kill_between_convert_and_split(tmp: Path) -> None:
         del os.environ["ARCHIVER_SPLIT_CHUNK_BYTES"]
 
 
+def test_convert_never_clobbers(tmp: Path) -> None:
+    print("\n── convert never clobbers existing files or part siblings ──")
+    tag = media_prep._PREP_TAG.lstrip(".")
+
+    mkv1 = tmp / "never_clobber_dup.mkv"
+    clean1 = tmp / "never_clobber_dup.mp4"
+    prep1 = tmp / f"never_clobber_dup.{tag}.mp4"
+    expected1 = tmp / f"never_clobber_dup.{tag}.2.mp4"
+    clean1_bytes = b"existing-clean-mp4-bytes"
+    prep1_bytes = b"existing-tgprep-mp4-bytes"
+    clean1.write_bytes(clean1_bytes)
+    prep1.write_bytes(prep1_bytes)
+    make_video(mkv1, seconds=2, vcodec="libx264", acodec="aac")
+    res1 = media_prep.prepare(mkv1)
+    check(res1.ok and res1.transformed and res1.outputs == [expected1],
+          "existing clean and .tgprep outputs -> prepares <stem>.tgprep.2.mp4")
+    check(expected1.exists(), "fallback .tgprep.2.mp4 output exists")
+    check(clean1.read_bytes() == clean1_bytes, "existing clean .mp4 bytes are untouched")
+    check(prep1.read_bytes() == prep1_bytes, "existing .tgprep.mp4 bytes are untouched")
+
+    mkv2 = tmp / "never_clobber_part.mkv"
+    part2 = tmp / "never_clobber_part_part001.mp4"
+    expected2 = tmp / f"never_clobber_part.{tag}.mp4"
+    part2_bytes = b"existing-part001-bytes"
+    part2.write_bytes(part2_bytes)
+    make_video(mkv2, seconds=2, vcodec="libx264", acodec="aac")
+    res2 = media_prep.prepare(mkv2)
+    check(res2.ok and res2.transformed and res2.outputs == [expected2],
+          "existing _part001 sibling -> prepares <stem>.tgprep.mp4")
+    check(expected2.exists(), "fallback .tgprep.mp4 output exists")
+    check(part2.read_bytes() == part2_bytes, "existing _part001 sibling bytes are untouched")
+
+    visible3 = tmp / "never_clobber_unhide.mp4"
+    staged3 = tmp / ".never_clobber_unhide.mp4"
+    visible3_bytes = b"existing-visible-bytes"
+    visible3.write_bytes(visible3_bytes)
+    staged3.write_bytes(b"staged-replacement-bytes")
+    unhid = media_prep._unhide(staged3)
+    check(unhid is None, "_unhide returns None when destination already exists")
+    check(visible3.read_bytes() == visible3_bytes, "_unhide leaves existing destination bytes untouched")
+    check(not staged3.exists(), "_unhide unlinks the staged dotfile when destination exists")
+
+    for p in (mkv1, clean1, prep1, expected1, mkv2, part2, expected2, visible3, staged3):
+        if p.exists():
+            media_prep._unlink(p)
+
+
 def test_split_seconds_from_minutes() -> None:
     print("\n── split_seconds_from_minutes parses the split_minutes setting ──")
     ssfm = media_prep.split_seconds_from_minutes
@@ -562,6 +609,8 @@ def test_split_seconds_from_minutes() -> None:
     check(ssfm(None) == 900.0, "None falls back to the default")
     check(ssfm(float("nan")) == 900.0, "NaN falls back to the default")
     check(ssfm(float("inf")) == 900.0, "infinite falls back to the default")
+    check(ssfm(True) == 900.0, "True falls back to the default")
+    check(ssfm(False) == 900.0, "False falls back to the default")
 
 
 def main() -> None:
@@ -577,6 +626,7 @@ def main() -> None:
         test_flv_not_kept_as_document(tmp)
         test_prep_lock_busy(tmp)
         test_convert_publishes_atomically(tmp)
+        test_convert_never_clobbers(tmp)
         test_streamable_temp_hidden(tmp)
         test_kill_between_convert_and_split(tmp)
     test_clean_upload_name()

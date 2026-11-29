@@ -45,6 +45,7 @@ split_group_key so the dispatcher ships them as a single ordered album.
 from __future__ import annotations
 
 import contextlib
+import glob
 import hashlib
 import logging
 import math
@@ -107,14 +108,17 @@ def split_seconds_from_minutes(raw: object) -> float | None:
     """Return split interval in seconds from a minutes config value.
 
     Missing/None -> 15-minute default; exactly 0 -> None (off);
-    non-numeric, NaN, infinite or negative -> warn and use the default.
+    non-numeric, bool, NaN, infinite or negative -> warn and use the default.
     """
     if raw is None:
         return DEFAULT_SPLIT_MINUTES * 60.0
-    try:
-        minutes = float(raw)  # type: ignore[arg-type]
-    except (TypeError, ValueError):
+    if isinstance(raw, bool):
         minutes = math.nan
+    else:
+        try:
+            minutes = float(raw)  # type: ignore[arg-type]
+        except (TypeError, ValueError):
+            minutes = math.nan
     if math.isnan(minutes) or math.isinf(minutes) or minutes < 0:
         log.warning("Invalid split_minutes value %r; using default %.0f minutes", raw, DEFAULT_SPLIT_MINUTES)
         return DEFAULT_SPLIT_MINUTES * 60.0
@@ -359,13 +363,24 @@ def _convert(src: Path, p: _Probe) -> Path | None:
     (output cleaned up)."""
     # Prefer a clean "<stem>.mp4" so the UPLOADED filename carries no internal
     # marker — the output path is what every send path names the Telegram file
-    # after. Fall back to the "<stem>.tgprep.mp4" tag only when the clean name
-    # would clobber bytes we don't own: the source itself (an incompatible-codec
-    # .mp4) or a pre-existing sibling. The tag stays a defensive last resort, not
-    # the default, so it never reaches Telegram in the common case.
-    clean = src.with_name(f"{src.stem}.mp4")
-    dst = (clean if clean != src and not clean.exists()
-           else src.with_name(f"{src.stem}{_PREP_TAG}.mp4"))
+    # after. Fall back to the "<stem>.tgprep.mp4" tag (and numbered variants if
+    # that is also taken) only when a candidate would clobber bytes we don't
+    # own: the source itself (an incompatible-codec .mp4), a pre-existing file,
+    # or pre-existing "<stem>_part*" split siblings. The tag stays a defensive
+    # last resort, not the default, so it never reaches Telegram in the common
+    # case.
+    def _is_free(cand: Path) -> bool:
+        return (cand != src
+                and not cand.exists()
+                and not any(src.parent.glob(f"{glob.escape(cand.stem)}_part*")))
+
+    dst = src.with_name(f"{src.stem}.mp4")
+    if not _is_free(dst):
+        dst = src.with_name(f"{src.stem}{_PREP_TAG}.mp4")
+        n = 2
+        while not _is_free(dst):
+            dst = src.with_name(f"{src.stem}{_PREP_TAG}.{n}.mp4")
+            n += 1
     work = dst.with_name("." + dst.name)
     tmp = work.with_name(f"{work.name}{_TMP_SUFFIX}")
 
@@ -405,6 +420,11 @@ def _convert(src: Path, p: _Probe) -> Path | None:
 def _unhide(staged: Path) -> Path | None:
     """Atomically reveal a hidden staged file by stripping its leading dot."""
     dst = staged.with_name(staged.name[1:])
+    if dst.exists():
+        log.warning("media_prep: could not publish %s → %s: %s",
+                    staged.name, dst.name, "destination already exists")
+        _unlink(staged)
+        return None
     try:
         os.replace(staged, dst)
     except OSError as e:

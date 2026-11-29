@@ -31,15 +31,6 @@ CONFIG_TOML = _osp.config_dir(_osp.RECORDER) / "config.toml"
 _opt = env.opt
 
 
-def _safe_float(raw: object, default: float) -> float:
-    """Parse a config float, falling back to `default` on garbage rather than
-    raising — a malformed tunable must never stop the recorder from starting."""
-    try:
-        return float(raw)  # type: ignore[arg-type]
-    except (TypeError, ValueError):
-        return default
-
-
 @dataclass(frozen=True)
 class RecorderConfig:
     poll_interval_s:     float
@@ -70,17 +61,12 @@ class RecorderConfig:
     max_session_minutes:      float = 0.0   # 0 = no cap on total session length
     stall_timeout_s:          float = 300.0
     # ── Split mode (see register_media / archiver.reconcile) ──────────────────
-    # Every recording longer than `split_minutes` is cut into ~that-long parts
-    # at enqueue, regardless of size. 0 disables duration splitting. The
-    # ~3.9 GiB upload ceiling split applies regardless. Mirrors
-    # archiver.reconcile's reading of the SAME config.toml key (both producers
-    # stay self-contained).
-    split_minutes:            float = 15.0
-
-    @property
-    def split_seconds(self) -> float | None:
-        """Duration split trigger in seconds, or None when explicitly off."""
-        return media_prep.split_seconds_from_minutes(self.split_minutes)
+    # Every recording longer than `split_minutes` (stored in seconds; None when
+    # disabled) is cut into ~that-long parts at enqueue, regardless of size. 0
+    # in config.toml disables duration splitting. The ~3.9 GiB upload ceiling
+    # split applies regardless. Mirrors archiver.reconcile's reading of the
+    # SAME config.toml key (both producers stay self-contained).
+    split_seconds:            float | None = 900.0
 
     @classmethod
     def load(cls) -> "RecorderConfig":
@@ -135,5 +121,5 @@ class RecorderConfig:
             max_zero_byte_reconnects = int(rec.get("max_zero_byte_reconnects", 3)),
             max_session_minutes      = float(rec.get("max_session_minutes", 0.0)),
             stall_timeout_s          = float(rec.get("stall_timeout_s", 300.0)),
-            split_minutes            = _safe_float(rec.get("split_minutes", 15.0), 15.0),
+            split_seconds            = media_prep.split_seconds_from_minutes(rec.get("split_minutes")),
         )

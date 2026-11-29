@@ -4,8 +4,7 @@ Single agent doc for this repo. Read first. Traps: `CLAUDE.md`. Architecture: `R
 
 ## Findings
 
-F27 [low · 1 · 2026-11-28] media_prep.py `_unhide`: `os.replace` overwrites visible same-name file; hidden staged debris never reaped, blocks `prune_empty_dirs` (suspected)
-F28 [low · 1 · 2026-11-28] recorder/config.py `split_seconds`: re-warns every access on bad `split_minutes`; double-parsed; bool `true` becomes 1 minute (suspected)
+None open.
 
 ## Commands
 
@@ -60,6 +59,7 @@ F28 [low · 1 · 2026-11-28] recorder/config.py `split_seconds`: re-warns every 
 - Drain tests needing an immediate reclaim after a failed send must set `stall_backoff_s=0` (default 300s backoff); see Seams 11b, 15.
 - Same-user recorder rows go up as one album per claim even with `BatchPolicy.SIZE_KEY` 1.
 - Archiver groups under min batch (10) wait up to 168h (`BatchPolicy.DEFAULT_WAIT_H`); hours without sends with pending rows is normal.
+- Seam: concurrent conversions of different sources sharing a stem have a check-then-rename race (per-source prep lock); accepted, rare.
 
 ## Known tech debt
 
@@ -125,8 +125,8 @@ F28 [low · 1 · 2026-11-28] recorder/config.py `split_seconds`: re-warns every 
 
 ### [Per-platform-loop-lanes-adr.md](Per-platform-loop-lanes-adr.md) - Accepted; Live
 - **Watch:** First quiet pause expected 2026-11-29 01:00-01:30 local per lane; confirm `ops health` shows `quiet` rows and logs show no scans 01-08.
-- **Watch:** X pass time under lanes plus quiet window estimated 17-20h; measure first full X pass after 2026-11-28 18:58 restart.
-- **Next:** Check both lanes' Watch lines (quiet pause 2026-11-29 01:00, X pass time), then verify F27 and F28, and fix verified ones via TriAPI dispatch.
+- **Watch:** X pass time under lanes plus quiet window estimated 17-20h; measure first full X pass after 2026-11-28 19:39 restart.
+- **Next:** Check both Watch lines (quiet pause 2026-11-29 01:00, X pass time).
 - **Seam:** Single mode passes no `quiet_cb`, so `ops health` renders a quiet pause as `scanning <p>/@<user>` with no quiet hint.
 - **Seam:** IG stories lane (`run_stories`) has no quiet check; harmless while sweeper is off, revisit if re-enabled.
 - **Seam:** In `single` mode with `ARCHIVER_MAX_CONCURRENT_PLATFORMS>0`, quiet sleep holds the platform semaphore (default 0 and `lanes` unaffected).
