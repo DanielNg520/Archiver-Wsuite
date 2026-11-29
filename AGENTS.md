@@ -4,8 +4,6 @@ Single agent doc for this repo. Read first. Traps: `CLAUDE.md`. Architecture: `R
 
 ## Findings
 
-F30 [medium · 1 · 2026-11-28] archiver/cli.py `_run_lane`: DB-open failure returns before `lane_stopped`, so `ops health` shows no red `stopped` row (verified)
-F31 [low · 1 · 2026-11-28] recorder/config.py: `split_seconds` default 900.0 duplicates `media_prep.DEFAULT_SPLIT_MINUTES` (verified)
 
 ## Commands
 
@@ -121,9 +119,9 @@ F31 [low · 1 · 2026-11-28] recorder/config.py: `split_seconds` default 900.0 d
 
 ### [Per-platform-loop-lanes-adr.md](Per-platform-loop-lanes-adr.md) - Accepted; Live
 - **Watch:** Quiet pause 2026-11-29 01:00-01:30 local per lane; `ops health` must show `quiet` rows, logs no scans 01-08.
-- **Watch:** First full X pass after the 2026-11-28 19:39 restart (all three workers restarted for 876c05a) est. 17-20h; check 2026-11-29 13:00-16:00.
+- **Watch:** First full X pass after the 2026-11-28 20:10 archiver restart est. 17-20h; check 2026-11-29 13:10-16:10.
 - **Watch:** 876c05a live: grep archiver/recorder logs for `destination already exists` (media_prep `_unhide`); a hit means a prep name race fired.
-- **Next:** Run the three Watch lines above, then fix F30 and F31 via dispatch.
+- **Next:** Run the three Watch lines above.
 - **Seam:** Single mode passes no `quiet_cb`, so `ops health` renders a quiet pause as `scanning <p>/@<user>` with no quiet hint.
 - **Seam:** IG stories lane (`run_stories`) has no quiet check; harmless while sweeper is off, revisit if re-enabled.
 - **Seam:** In `single` mode with `ARCHIVER_MAX_CONCURRENT_PLATFORMS>0`, quiet sleep holds the platform semaphore (default 0 and `lanes` unaffected).

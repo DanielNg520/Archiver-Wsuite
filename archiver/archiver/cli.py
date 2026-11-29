@@ -2273,6 +2273,7 @@ def cmd_loop(args, config: Config, db: ItemStore) -> int:
                 except Exception as e:
                     loop_logger.error(
                         "[%s] lane: cannot open DB (%s) — lane stopped", p, e)
+                    loop_state.lane_stopped(p, 0)
                     return
                 loop_logger.info("[%s] lane started", p)
                 rc = 1

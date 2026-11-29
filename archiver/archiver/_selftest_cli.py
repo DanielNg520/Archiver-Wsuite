@@ -749,6 +749,35 @@ def scenario_cmd_loop_lanes() -> None:
               "cmd_loop lanes: --platform filter spawns single lane-tiktok thread")
         check_loop_cleanup("platform filter")
 
+        # 4b. DB open failure still marks the lane stopped (F30)
+        reset()
+        platforms[:] = [
+            types.SimpleNamespace(name="x", fetches=True),
+            types.SimpleNamespace(name="tiktok", fetches=True),
+        ]
+        orig_item_store = cli.ItemStore
+
+        class _BoomStore:
+            @staticmethod
+            def open(path):
+                if threading.current_thread().name == "lane-x":
+                    raise RuntimeError("db boom")
+                return orig_item_store.open(path)
+
+        scripts.update({"tiktok": [1]})
+        cli.ItemStore = _BoomStore
+        try:
+            rc = cli.cmd_loop(types.SimpleNamespace(**base), config, main_db)
+        finally:
+            cli.ItemStore = orig_item_store
+        check((("x", 0), {}) in lane_stopped_calls,
+              "cmd_loop lanes: DB open failure marks lane stopped")
+        check(not any(r[0] == "x" for r in recorded_runs),
+              "cmd_loop lanes: failed lane never runs")
+        check(sum(1 for r in recorded_runs if r[0] == "tiktok") == 1,
+              "cmd_loop lanes: other lane still runs")
+        check_loop_cleanup("db open failure")
+
         # 5. Instagram lane: own interval and cookie refresh on its own DB
         reset()
         platforms[:] = [

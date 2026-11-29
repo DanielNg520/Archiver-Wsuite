@@ -66,7 +66,7 @@ class RecorderConfig:
     # in config.toml disables duration splitting. The ~3.9 GiB upload ceiling
     # split applies regardless. Mirrors archiver.reconcile's reading of the
     # SAME config.toml key (both producers stay self-contained).
-    split_seconds:            float | None = 900.0
+    split_seconds:            float | None = media_prep.DEFAULT_SPLIT_MINUTES * 60.0
 
     @classmethod
     def load(cls) -> "RecorderConfig":
