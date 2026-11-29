@@ -23,6 +23,14 @@ a `scans` LIST — one (platform, user, since) entry per platform actively
 scanning — maintained in an in-process registry that scan_start/scan_done keep
 current. Legacy single `platform`/`user` fields mirror the most-recent scan so
 an older ops reader still shows something sane.
+
+Lanes mode: each platform lane writes its own entry in a `lanes` map
+`{platform: {phase (running|sleeping|stopped), run_n, user, since, wake_at?, quiet_until?}}`
+via `lane_running`, `lane_quiet`, `lane_sleeping`, `lane_stopped`, and
+`lane_exit`. Top-level
+`phase` is `"running"` if any lane runs, else `"sleeping"` with the earliest
+lane `wake_at`; there is no top-level `run_n` in lanes mode (each lane has its
+own).
 """
 
 from __future__ import annotations
@@ -47,6 +55,8 @@ _PHASES = ("running", "sleeping")
 # is the natural key.
 _active: "dict[str, dict]" = {}
 _active_lock = threading.Lock()
+# Per-lane registry for lanes mode, guarded by `_active_lock` across lane threads.
+_lanes: "dict[str, dict]" = {}
 
 
 def write_running(run_n: int, *, platform: str | None = None,
@@ -105,12 +115,85 @@ def write_sleeping(run_n: int, wake_at: float, *,
             "since": now, "wake_at": wake_at, "updated_at": now}, path)
 
 
+def lane_running(lane: str, run_n: int, *, user: str | None = None,
+                 path: Path = DEFAULT_PATH) -> None:
+    """Mark `lane` as running cycle `run_n`, clearing any prior wake/quiet
+    state."""
+    now = time.time()
+    with _active_lock:
+        _lanes[lane] = {"phase": "running", "run_n": run_n,
+                        "user": user, "since": now}
+        _emit_lanes(now, path)
+
+
+def lane_quiet(lane: str, until: float, *,
+               path: Path = DEFAULT_PATH) -> None:
+    """Annotate an active `lane` with a quiet-window deadline while keeping it
+    in the 'running' phase."""
+    now = time.time()
+    with _active_lock:
+        entry = _lanes.get(lane)
+        if entry is None:
+            return
+        entry["quiet_until"] = until
+        _emit_lanes(now, path)
+
+
+def lane_sleeping(lane: str, run_n: int, wake_at: float, *,
+                  path: Path = DEFAULT_PATH) -> None:
+    """Mark `lane` as sleeping until `wake_at` (epoch secs) after cycle
+    `run_n`."""
+    now = time.time()
+    with _active_lock:
+        _lanes[lane] = {"phase": "sleeping", "run_n": run_n,
+                        "since": now, "wake_at": wake_at}
+        _emit_lanes(now, path)
+
+
+def lane_exit(lane: str, *, path: Path = DEFAULT_PATH) -> None:
+    """Drop `lane` from the registry and rewrite the heartbeat if other lanes
+    remain."""
+    now = time.time()
+    with _active_lock:
+        _lanes.pop(lane, None)
+        if _lanes:
+            _emit_lanes(now, path)
+
+
+def lane_stopped(lane: str, run_n: int, *, path: Path = DEFAULT_PATH) -> None:
+    """Mark `lane` as stopped (it bailed or died while the loop keeps running)
+    so health keeps showing it."""
+    now = time.time()
+    with _active_lock:
+        _lanes[lane] = {"phase": "stopped", "run_n": run_n, "since": now}
+        _emit_lanes(now, path)
+
+
+def _emit_lanes(now: float, path: Path) -> None:
+    """Write the per-lane heartbeat from `_lanes`. Caller holds `_active_lock`."""
+    running = any(e.get("phase") == "running" for e in _lanes.values())
+    phase = "running" if running else "sleeping"
+    state = {
+        "pid": os.getpid(),
+        "phase": phase,
+        "since": now,
+        "updated_at": now,
+        "lanes": {k: dict(v) for k, v in _lanes.items()},
+    }
+    if not running:
+        wake_times = [e["wake_at"] for e in _lanes.values() if "wake_at" in e]
+        if wake_times:
+            state["wake_at"] = min(wake_times)
+    _write(state, path)
+
+
 def clear(path: Path = DEFAULT_PATH) -> None:
     """Remove the heartbeat — call when the loop exits, so a stopped loop
     doesn't read back as forever 'sleeping' (belt-and-suspenders with the
     pid-liveness check on the reader)."""
     with _active_lock:
         _active.clear()
+        _lanes.clear()
     heartbeat.clear(path)
 
 

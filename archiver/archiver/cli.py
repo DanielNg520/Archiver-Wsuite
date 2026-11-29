@@ -809,7 +809,8 @@ def cmd_backfill(args, config: Config, db: ItemStore) -> int:
 
 
 def cmd_run(args, config: Config, db: ItemStore, *, phase_cb=None,
-            done_cb=None, ingest_lock=None, shared_tail: bool = True) -> int:
+            done_cb=None, quiet_cb=None, ingest_lock=None,
+            shared_tail: bool = True) -> int:
     user_filter = args.user.lstrip("@") if args.user else None
 
     if getattr(args, "full_history", False):
@@ -840,6 +841,7 @@ def cmd_run(args, config: Config, db: ItemStore, *, phase_cb=None,
         user_filter     = user_filter,
         on_user         = phase_cb,
         on_platform_done = done_cb,
+        on_quiet        = quiet_cb,
         shared_tail     = shared_tail,
     ))
 
@@ -2129,9 +2131,6 @@ def cmd_loop(args, config: Config, db: ItemStore) -> int:
 
     totals = {"runs": 0, "failures": 0}
     totals_lock = threading.Lock()
-    hb_lock = threading.Lock()
-    running: set[str] = set()
-    wake_at: dict[str, float] = {}
 
     def _loop_lane(lane_args, lane_db, lane: str | None) -> int:
         run_n = 0
@@ -2143,28 +2142,22 @@ def cmd_loop(args, config: Config, db: ItemStore) -> int:
             if lane is None:
                 loop_state.write_running(n)
                 return
-            with hb_lock:
-                running.add(lane)
-                wake_at.pop(lane, None)
-                loop_state.write_running(n, platform=lane, user=None)
+            loop_state.lane_running(lane, n)
 
         def _hb_sleep(n: int, wake_epoch: float) -> None:
             if lane is None:
                 loop_state.write_sleeping(n, wake_epoch)
                 return
-            with hb_lock:
-                running.discard(lane)
-                wake_at[lane] = wake_epoch
-                loop_state.scan_done(n, lane)
-                if not running:
-                    loop_state.write_sleeping(n, min(wake_at.values()))
+            loop_state.lane_sleeping(lane, n, wake_epoch)
 
         def _hb_exit() -> None:
             if lane is None:
                 return
-            with hb_lock:
-                running.discard(lane)
-                wake_at.pop(lane, None)
+            if stop_requested[0]:
+                loop_state.lane_exit(lane)
+            else:
+                # Bailed or crashed lanes stay visible as stopped.
+                loop_state.lane_stopped(lane, run_n)
 
         try:
             while not stop_requested[0]:
@@ -2181,13 +2174,27 @@ def cmd_loop(args, config: Config, db: ItemStore) -> int:
                     if not lane_args.platform or lane_args.platform == "instagram":
                         from . import cookies
                         cookies.maybe_refresh_instagram_cookies(config, lane_db)
+                    # Route progress to the lane registry or flat state.
+                    if lane is None:
+                        phase_cb = (
+                            lambda p, u, _n=run_n:
+                                loop_state.write_running(_n, platform=p, user=u))
+                        done_cb = (lambda p, _n=run_n:
+                                   loop_state.scan_done(_n, p))
+                        quiet_cb = None
+                    else:
+                        phase_cb = (
+                            lambda p, u, _n=run_n:
+                                loop_state.lane_running(lane, _n, user=u))
+                        done_cb = (lambda p, _n=run_n:
+                                   loop_state.lane_running(lane, _n))
+                        quiet_cb = (lambda p, until:
+                                    loop_state.lane_quiet(lane, until))
                     rc = cmd_run(
                         lane_args, config, lane_db, ingest_lock=ingest_lock,
-                        phase_cb=(
-                            lambda p, u, _n=run_n:
-                                loop_state.write_running(_n, platform=p, user=u)),
-                        done_cb=(lambda p, _n=run_n:
-                                 loop_state.scan_done(_n, p)),
+                        phase_cb=phase_cb,
+                        done_cb=done_cb,
+                        quiet_cb=quiet_cb,
                         shared_tail=(lane is None),
                     )
                 except KeyboardInterrupt:

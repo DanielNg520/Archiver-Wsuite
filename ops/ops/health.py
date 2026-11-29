@@ -884,6 +884,59 @@ def _cont(value: str) -> str:
     return f"   {' ' * 9} {value}"
 
 
+def _archiver_lane_rows(phase: dict, anim: "int | None") -> list[str]:
+    """The lanes-mode phase rows — a header plus one continuation row per
+    platform lane with its own state and `run #`."""
+    lanes = phase["lanes"]
+    running = sum(
+        1 for lane in lanes.values() if lane.get("phase") == "running"
+    )
+    rows: list[str] = []
+    if running:
+        sc = _spin(anim)
+        mark = _c(sc + " ", _CYAN) if sc else _c("◉ ", _GREEN)
+        rows.append(_row(
+            "phase",
+            mark + _c(f"{running}/{len(lanes)} lanes scanning", _GREEN),
+        ))
+    else:
+        wake = phase.get("wake_at")
+        nxt = (_c(f"  ·  next run {_humanize_until(wake)}", _DIM)
+               if wake else "")
+        rows.append(_row("phase", _c("○ all lanes resting", _TEXT) + nxt))
+    now = time.time()
+    for p in sorted(lanes):
+        lane = lanes[p]
+        color = _TEXT
+        if lane.get("phase") == "running":
+            quiet_until = lane.get("quiet_until")
+            if quiet_until is not None and quiet_until > now:
+                label = f"{p}  quiet"
+                color = _AMBER
+                head_tail = f"  ·  resumes {_humanize_until(quiet_until)}"
+            else:
+                user = lane.get("user")
+                label = f"{p}/@{user}" if user else f"{p}  scanning"
+                since = lane.get("since")
+                head_tail = (f"  ·  {_humanize_age_epoch(since)}"
+                             if since else "")
+        elif lane.get("phase") == "stopped":
+            label = f"{p}  stopped"
+            color = _RED
+            since = lane.get("since")
+            head_tail = (f"  ·  since {_humanize_age_epoch(since)}"
+                         if since else "")
+        else:
+            label = f"{p}  resting"
+            wake_at = lane.get("wake_at")
+            head_tail = (f"  ·  next run {_humanize_until(wake_at)}"
+                         if wake_at else "")
+        run_n = lane.get("run_n")
+        tail = head_tail + (f"  ·  run #{run_n}" if run_n else "")
+        rows.append(_cont(_c(f"• {label}", color) + _c(tail, _DIM)))
+    return rows
+
+
 def down_services(
     live: dict[str, tuple[int | None, str]], bot_job: str | None
 ) -> list[str]:
@@ -1035,7 +1088,10 @@ def render(anim: "int | None" = None) -> str:
     # header's running/NOT-running only proves the process exists — this row
     # says which of the two things an alive loop is actually doing.
     phase = archiver_loop_phase() if pid else None
-    if phase:
+    if phase and phase.get("lanes"):
+        # lanes mode (per-platform loop lanes ADR) — one row per lane
+        rows.extend(_archiver_lane_rows(phase, anim))
+    elif phase:
         run_n = phase.get("run_n")
         tag = f"  ·  run #{run_n}" if run_n else ""
         if phase["phase"] == "running":

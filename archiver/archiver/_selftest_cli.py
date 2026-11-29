@@ -523,6 +523,11 @@ def scenario_cmd_loop_lanes() -> None:
     running_calls: list = []
     sleeping_calls: list = []
     scan_done_calls: list = []
+    lane_running_calls: list = []
+    lane_quiet_calls: list = []
+    lane_sleeping_calls: list = []
+    lane_exit_calls: list = []
+    lane_stopped_calls: list = []
     clear_calls: list = []
 
     def _rec(bucket: list, item) -> None:
@@ -550,6 +555,7 @@ def scenario_cmd_loop_lanes() -> None:
                 db is main_db,
                 db,
                 threading.current_thread().name,
+                kw,
             ))
             seq = scripts.get(lane_args.platform)
             if not seq:
@@ -577,6 +583,11 @@ def scenario_cmd_loop_lanes() -> None:
             running_calls.clear()
             sleeping_calls.clear()
             scan_done_calls.clear()
+            lane_running_calls.clear()
+            lane_quiet_calls.clear()
+            lane_sleeping_calls.clear()
+            lane_exit_calls.clear()
+            lane_stopped_calls.clear()
             clear_calls.clear()
             hk_calls.clear()
         hk_event.clear()
@@ -591,6 +602,11 @@ def scenario_cmd_loop_lanes() -> None:
     orig_write_running = loop_state.write_running
     orig_write_sleeping = loop_state.write_sleeping
     orig_scan_done = loop_state.scan_done
+    orig_lane_running = loop_state.lane_running
+    orig_lane_quiet = loop_state.lane_quiet
+    orig_lane_sleeping = loop_state.lane_sleeping
+    orig_lane_exit = loop_state.lane_exit
+    orig_lane_stopped = loop_state.lane_stopped
     orig_clear = loop_state.clear
 
     before_sigint = signal.getsignal(signal.SIGINT)
@@ -612,6 +628,11 @@ def scenario_cmd_loop_lanes() -> None:
         loop_state.write_running = lambda *a, **kw: _rec(running_calls, (a, kw))
         loop_state.write_sleeping = lambda *a, **kw: _rec(sleeping_calls, (a, kw))
         loop_state.scan_done = lambda *a, **kw: _rec(scan_done_calls, (a, kw))
+        loop_state.lane_running = lambda *a, **kw: _rec(lane_running_calls, (a, kw))
+        loop_state.lane_quiet = lambda *a, **kw: _rec(lane_quiet_calls, (a, kw))
+        loop_state.lane_sleeping = lambda *a, **kw: _rec(lane_sleeping_calls, (a, kw))
+        loop_state.lane_exit = lambda *a, **kw: _rec(lane_exit_calls, (a, kw))
+        loop_state.lane_stopped = lambda *a, **kw: _rec(lane_stopped_calls, (a, kw))
         loop_state.clear = lambda *a, **kw: _rec(clear_calls, (a, kw))
 
         config = types.SimpleNamespace(
@@ -651,9 +672,28 @@ def scenario_cmd_loop_lanes() -> None:
               and all(r[4] == "lane-tiktok" for r in tt_runs),
               "cmd_loop lanes: thread names match lane-<platform>")
         check(args.platform is None, "cmd_loop lanes: caller args.platform unchanged")
-        check(bool(running_calls)
-              and all(kw.get("platform") is not None for _a, kw in running_calls),
-              "cmd_loop lanes: write_running never called with platform=None")
+        check(not running_calls and not sleeping_calls and not scan_done_calls,
+              "cmd_loop lanes: never calls write_running/write_sleeping/scan_done")
+        check({a[0] for a, _kw in lane_running_calls} >= {"x", "tiktok"},
+              "cmd_loop lanes: lane_running called for x and tiktok")
+        check(any(a[0] == "x" for a, _kw in lane_sleeping_calls),
+              "cmd_loop lanes: lane_sleeping called for x")
+        check({a[0] for a, _kw in lane_stopped_calls} == {"x", "tiktok"},
+              "cmd_loop lanes: bailed lanes call lane_stopped")
+        check(not lane_exit_calls,
+              "cmd_loop lanes: bailed lanes never call lane_exit")
+        x_kw = x_runs[0][5]
+        with lock:
+            lane_running_calls.clear()
+            lane_quiet_calls.clear()
+        x_kw["phase_cb"]("x", "alice")
+        x_kw["done_cb"]("x")
+        x_kw["quiet_cb"]("x", 123.0)
+        check(lane_running_calls == [(("x", 1), {"user": "alice"}),
+                                     (("x", 1), {})],
+              "cmd_loop lanes: phase_cb and done_cb forward to lane_running")
+        check(lane_quiet_calls == [(("x", 123.0), {})],
+              "cmd_loop lanes: quiet_cb forwards to lane_quiet")
         check(len(clear_calls) > 0, "cmd_loop lanes: clear called on exit")
         check_loop_cleanup("one lane per fetching platform")
 
@@ -691,6 +731,10 @@ def scenario_cmd_loop_lanes() -> None:
         check(rc == 0, "cmd_loop lanes: stop request exits with rc 0")
         check(tt_count < 1000,
               "cmd_loop lanes: tiktok stops early on shared stop flag")
+        check({a[0] for a, _kw in lane_exit_calls} == {"x", "tiktok"},
+              "cmd_loop lanes: stopped-by-request lanes call lane_exit")
+        check(not lane_stopped_calls,
+              "cmd_loop lanes: stop request never marks a lane stopped")
         check_loop_cleanup("stop request")
 
         # 4. --platform filter
@@ -758,6 +802,12 @@ def scenario_cmd_loop_lanes() -> None:
               "cmd_loop lanes: single mode runs on MainThread with main_db")
         check(len(hk_calls) == 0,
               "cmd_loop lanes: single mode does not run sweeper housekeeping")
+        check(all(r[5]["quiet_cb"] is None for r in recorded_runs),
+              "cmd_loop lanes: single mode passes quiet_cb=None")
+        check(not lane_running_calls and not lane_quiet_calls
+              and not lane_sleeping_calls and not lane_exit_calls
+              and not lane_stopped_calls,
+              "cmd_loop lanes: single mode never calls lane_* writers")
         check_loop_cleanup("rollback single")
 
         # 8. Lanes need the ingest sweeper
@@ -792,8 +842,89 @@ def scenario_cmd_loop_lanes() -> None:
         loop_state.write_running = orig_write_running
         loop_state.write_sleeping = orig_write_sleeping
         loop_state.scan_done = orig_scan_done
+        loop_state.lane_running = orig_lane_running
+        loop_state.lane_quiet = orig_lane_quiet
+        loop_state.lane_sleeping = orig_lane_sleeping
+        loop_state.lane_exit = orig_lane_exit
+        loop_state.lane_stopped = orig_lane_stopped
         loop_state.clear = orig_clear
         main_db.close()
+
+
+# ── G3. loop_state lanes heartbeat ──────────────────────────────────────────
+def scenario_loop_state_lanes() -> None:
+    p = Path(tempfile.mkdtemp()) / "loop.json"
+    try:
+        t = time.time()
+        loop_state.lane_running("x", 1, user="a", path=p)
+        loop_state.lane_sleeping("tiktok", 2, t + 100, path=p)
+        s = loop_state.read(p)
+        check(s is not None
+              and s["phase"] == "running"
+              and set(s["lanes"]) == {"x", "tiktok"}
+              and s["lanes"]["x"]["user"] == "a"
+              and s["lanes"]["x"]["run_n"] == 1
+              and "run_n" not in s,
+              "loop_state lanes: mixed running/sleeping lanes aggregate")
+
+        loop_state.lane_quiet("x", t + 50, path=p)
+        s = loop_state.read(p)
+        check(s is not None
+              and s["lanes"]["x"]["quiet_until"] == t + 50
+              and s["lanes"]["x"]["phase"] == "running",
+              "loop_state lanes: lane_quiet sets quiet_until while running")
+
+        prev_updated = s["updated_at"]
+        loop_state.lane_quiet("instagram", t + 50, path=p)
+        s = loop_state.read(p)
+        check(s is not None
+              and s["updated_at"] == prev_updated
+              and "instagram" not in s["lanes"],
+              "loop_state lanes: lane_quiet ignores absent lane")
+
+        loop_state.lane_sleeping("x", 1, t + 30, path=p)
+        s = loop_state.read(p)
+        check(s is not None
+              and s["phase"] == "sleeping"
+              and s["wake_at"] == t + 30
+              and "quiet_until" not in s["lanes"]["x"],
+              "loop_state lanes: sleeping aggregates earliest wake_at and clears quiet_until")
+
+        loop_state.lane_running("x", 2, path=p)
+        s = loop_state.read(p)
+        check(s is not None
+              and s["phase"] == "running"
+              and "wake_at" not in s["lanes"]["x"]
+              and s["lanes"]["x"]["user"] is None,
+              "loop_state lanes: lane_running clears wake_at and resets user")
+
+        loop_state.lane_exit("x", path=p)
+        s = loop_state.read(p)
+        check(s is not None
+              and set(s["lanes"]) == {"tiktok"}
+              and s["phase"] == "sleeping"
+              and s["wake_at"] == t + 100,
+              "loop_state lanes: lane_exit updates remaining lanes")
+
+        loop_state.lane_stopped("tiktok", 3, path=p)
+        s = loop_state.read(p)
+        check(s is not None
+              and s["lanes"]["tiktok"]["phase"] == "stopped"
+              and s["lanes"]["tiktok"]["run_n"] == 3
+              and s["phase"] == "sleeping"
+              and "wake_at" not in s,
+              "loop_state lanes: lane_stopped keeps the lane visible as stopped")
+
+        loop_state.lane_exit("tiktok", path=p)
+        s = loop_state.read(p)
+        check(s is not None and set(s["lanes"]) == {"tiktok"},
+              "loop_state lanes: last lane_exit does not rewrite")
+
+        loop_state.clear(p)
+        check(loop_state.read(p) is None and loop_state._lanes == {},
+              "loop_state lanes: clear removes file and clears _lanes")
+    finally:
+        loop_state.clear(p)
 
 
 # ── H. cmd_config ───────────────────────────────────────────────────────────
@@ -1154,6 +1285,7 @@ def main() -> int:
         scenario_cmd_stories()
         scenario_cmd_loop()
         scenario_cmd_loop_lanes()
+        scenario_loop_state_lanes()
         scenario_cmd_config()
         scenario_cmd_migrate()
         scenario_cmd_cookies_seed()

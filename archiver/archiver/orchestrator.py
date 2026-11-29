@@ -224,6 +224,7 @@ class Archiver:
                   user_filter:     str | None = None,
                   on_user=None,
                   on_platform_done=None,
+                  on_quiet=None,
                   shared_tail: bool = True) -> dict[str, dict]:
         """Run a full cycle. Returns per-(platform, user) results.
 
@@ -234,6 +235,10 @@ class Archiver:
         finishes ALL its users, so the supervisor can drop it from the set of
         concurrently-scanning platforms (a finished platform must stop reading
         as 'still scanning' while slower ones in the same run keep going).
+
+        on_quiet(platform_name, until_epoch) — optional hook called when a
+        platform enters a quiet-window pause, with the epoch time the pause
+        ends, so the heartbeat can show a quiet lane instead of a stuck scan.
 
         shared_tail=False (loop lanes) skips the whole-archive steps — unsorted
         sort, non-fetching reconcile, orphaned ingest, hash backfill, pending
@@ -276,7 +281,7 @@ class Archiver:
         # table; the dispatcher drains them asynchronously. There is no
         # enqueue handoff and no reconcile bridge — one table, one truth.
         await self._run_platforms(platforms, user_filter, run_time, results,
-                                  on_user, on_platform_done)
+                                  on_user, on_platform_done, on_quiet=on_quiet)
         # Drop-folder ingestion runs under ingest_lock so a concurrent fast
         # sweeper (loop) can't prep the same file at the same time. Downloads
         # above are already done, so holding it here blocks nothing but a
@@ -645,6 +650,7 @@ class Archiver:
         results: dict[str, dict],
         on_user=None,
         on_platform_done=None,
+        on_quiet=None,
     ) -> None:
         """Fan the fetching platforms out CONCURRENTLY — each on its own DB
         connection and its own pace — so a slow platform (Instagram's long
@@ -675,7 +681,7 @@ class Archiver:
 
         outcomes = await asyncio.gather(*(
             self._run_one_platform(p, user_filter, run_time, results, on_user,
-                                   sem, on_platform_done)
+                                   sem, on_platform_done, on_quiet=on_quiet)
             for p in fetching
         ), return_exceptions=True)
         # A platform loop should catch its own errors below; this is the
@@ -764,6 +770,7 @@ class Archiver:
         on_user,
         sem: "asyncio.Semaphore",
         on_platform_done=None,
+        on_quiet=None,
     ) -> None:
         """One platform's health-check + per-user loop, on a PRIVATE DB
         connection so concurrent platforms never share a sqlite connection.
@@ -873,6 +880,11 @@ class Archiver:
                             "[%s] quiet window — pausing %.0f min before @%s",
                             platform.name, wait / 60, username,
                         )
+                        if on_quiet is not None:
+                            try:
+                                on_quiet(platform.name, time.time() + wait)
+                            except Exception:
+                                pass   # a status hook must never break the run
                         await asyncio.sleep(wait)
                     elif walked[0] > 0:
                         if skip_gap[0]:

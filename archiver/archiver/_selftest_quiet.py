@@ -8,6 +8,7 @@ import dataclasses
 import os
 import sys
 import tempfile
+import time
 import types
 from collections.abc import Callable
 from datetime import datetime, timezone
@@ -113,6 +114,8 @@ def _parse_quiet_env(
 def _run_scan(
     plat: _FakeNoQuietPlatform,
     wait_fn: Callable[[int], float],
+    *,
+    on_quiet: Callable[[str, float], None] | None = None,
 ) -> tuple[list[tuple[tuple[int, int] | None, str]], list[float], dict]:
     quiet_calls: list[tuple[tuple[int, int] | None, str]] = []
     sleeps: list[float] = []
@@ -148,6 +151,7 @@ def _run_scan(
                     res,
                     None,
                     asyncio.Semaphore(1),
+                    on_quiet=on_quiet,
                 )
             )
     finally:
@@ -243,6 +247,39 @@ def _test_scan() -> None:
     check(
         all(res3.get(f"x/{u}", {}).get("status") == "ok" for u in plat3.users),
         "case 3: all three user results have status 'ok'",
+    )
+
+    hook: list[tuple[str, float]] = []
+    t0 = time.time()
+    _run_scan(
+        _FakeXPlatform(),
+        lambda n: 3600.0 if n == 2 else 0.0,
+        on_quiet=lambda name, until: hook.append((name, until)),
+    )
+    t1 = time.time()
+    check(len(hook) == 1, "case 4: on_quiet called once, only for the quiet pause")
+    check(hook[0][0] == "x", "case 4: on_quiet receives the platform name")
+    check(
+        t0 + 3600.0 <= hook[0][1] <= t1 + 3600.0,
+        "case 4: on_quiet until = now + wait",
+    )
+
+    def _raise_quiet(_name: str, _until: float) -> None:
+        raise RuntimeError("boom")
+
+    plat5 = _FakeXPlatform()
+    _, _, res5 = _run_scan(
+        plat5,
+        lambda n: 3600.0 if n == 2 else 0.0,
+        on_quiet=_raise_quiet,
+    )
+    check(
+        len(plat5.order) == 3,
+        "case 5: raising on_quiet does not break the run: all three users scanned",
+    )
+    check(
+        all(res5.get(f"x/{u}", {}).get("status") == "ok" for u in plat5.users),
+        "case 5: raising on_quiet does not break the run: all results have status 'ok'",
     )
 
 

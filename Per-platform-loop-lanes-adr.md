@@ -1,6 +1,6 @@
 # ADR: Per-Platform Loop Lanes and Bot-Detection Protection
 
-Status: Accepted (owner, 2026-11-28); L1 live, L2 and L3 built+tested (live at L5 restart), L4 next
+Status: Accepted (owner, 2026-11-28); L1 live, L2-L4 built+tested (live at L5 restart), L5 next
 
 ## Context
 
@@ -34,11 +34,10 @@ Status: Accepted (owner, 2026-11-28); L1 live, L2 and L3 built+tested (live at L
 - **Sweeper requirement:** Lane mode requires the ingest sweeper; with `--ingest-interval 0`, the loop logs a warning and runs `single` mode.
 - **Failure budget:** `--max-fails` counts per lane; a lane at limit stops and logs `ERROR`; process exits 1 only when every lane stops (`Restart=always` restarts).
 - **Stop handling:** Lanes poll shared `stop_requested` in 1 s sleep chunks like the main loop; `cmd_loop` joins lane threads on exit.
-- **Heartbeat (`archiver/archiver/loop_state.py`):** Add `lanes` map `{platform: {phase, run_n, user, since, wake_at}}`; top-level `phase` is `running` if any runs, else `sleeping` (earliest `wake_at`).
-- **Active state & health:** Lane sleep clears only its own `_active` entry; `ops health` (`ops/ops/health.py:1037`) shows lane rows when `lanes` exists, keeping single-mode display unchanged.
+- **Heartbeat (`archiver/archiver/loop_state.py`):** `lane_running`/`lane_quiet`/`lane_sleeping`/`lane_stopped`/`lane_exit` write `lanes` `{platform: {phase, run_n, user, since, wake_at?, quiet_until?}}` (`running|sleeping|stopped`); top-level `phase` is `running` if any runs, else `sleeping` (earliest `wake_at`).
+- **Active state & health:** `_archiver_lane_rows` (`ops/ops/health.py`) renders header plus one row per lane (`<p>/@<user>`, `scanning`, `quiet`, `resting`, red `stopped`) with `run #N`; single-mode display unchanged.
 - **Gallery-dl lock:** `_GDL_LOCK` still serializes gallery-dl critical sections across X and Instagram unchanged.
 - **Lane set:** `ARCHIVER_LOOP_MODE=lanes|single` (default `lanes`, unknown warns); `lane-<platform>` per `fetches` platform (download-disabled included); `single` fallback when `--ingest-interval 0` or no `--platform` match.
-- **Interim heartbeat (L3):** Lanes write only their own `scans` entry (`write_running(platform=lane)`, `scan_done`); `write_sleeping` runs only when all lanes sleep (earliest wake); never `platform=None`.
 - **X1 (logger attachment):** Attach `_ExtractorErrorDetector` to extractor category logger (`twitter`, `instagram`) in addition to `gallery_dl`.
 - **X2 (gone retirement):** Add "user is suspended" to `ACCOUNT_GONE_SIGNALS`; retire X "could not be found" after 3 consecutive passes with not-found and 0 new files.
 - **X2 (strikes & guard):** Persist `x_notfound:<user>` in `suite.db` `metadata` (`meta_get`/`meta_set`, reset when found); 5 consecutive not-founds in one run (`_SESSION_DEATH_THRESHOLD`) raise `AuthError`.
@@ -47,7 +46,7 @@ Status: Accepted (owner, 2026-11-28); L1 live, L2 and L3 built+tested (live at L
 - **Q1 defaults:** `01-08` local (server timezone America/Los_Angeles) for X, TikTok and Instagram: a normal human sleep stretch.
 - **Q1 enforcement:** `_scan` (`orchestrator.py:839`) checks before each user; inside the window it sleeps until window end plus a random 0-30 min, in both loop modes.
 - **Q1 edges:** Window start also gets a random 0-30 min offset each day, so pauses never begin on a fixed clock.
-- **Q1 heartbeat:** The lane entry gains `quiet_until`, so `ops health` shows a quiet lane instead of a stuck scan.
+- **Q1 heartbeat:** `_scan` calls `on_quiet(platform, until)` (threaded like `on_platform_done` via `cmd_run` `quiet_cb`); lanes invoke `lane_quiet` setting `quiet_until`, while single mode passes no `quiet_cb`.
 - **Q1 cost:** About 7h less scan time per day; an X pass of about 12-14h becomes about 17-20h (estimate).
 
 ## Bot-detection protocol
@@ -75,7 +74,6 @@ Status: Accepted (owner, 2026-11-28); L1 live, L2 and L3 built+tested (live at L
 - X account is age-verified; "User is age-restricted" (reason "Suspended") is not treated as gone (owner, 2026-11-28).
 - Quiet window `01-08` local, chosen purely to counter bot detection by mimicking human sleep; network speed is not a factor (owner, 2026-11-28).
 - Defaults approved: lanes on by default, Instagram hourly tick, X 3-strike not-found retirement (owner, 2026-11-28).
-- Interim L3 heartbeat until L4: lanes update only their own `scans` entry, `write_sleeping` requires all lanes sleeping (earliest wake), never `platform=None` (owner, 2026-11-28).
 
 ## Gaps closed
 

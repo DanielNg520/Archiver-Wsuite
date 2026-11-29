@@ -2,7 +2,7 @@
 ops._selftest_health
 ─────────────────────
 Regression coverage for `ops.health`'s pure/lightly-coupled logic:
-drain_eta_fields, _humanize_eta, queue_health, recorder_stall_warning, _same_volume, _disk_fields.
+drain_eta_fields, _humanize_eta, queue_health, recorder_stall_warning, _same_volume, _disk_fields, _archiver_lane_rows.
 Found untested in the 2026-09-19 codebase-wide gap audit (AGENTS.md's
 "Repo audit backlog") -- this is the tool every restart/deploy go/no-go
 call in the suite runs through, and had zero coverage anywhere.
@@ -21,6 +21,7 @@ assertion, nonzero exit on first failure.
 from __future__ import annotations
 
 import tempfile
+import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -202,6 +203,99 @@ def main() -> int:
     ok(h.recorder_stall_warning({"oldest_recorder_pending": "not-a-date"},
            now=now) is None,
        "recorder_stall_warning: None for unparseable timestamp")
+
+    # ── _archiver_lane_rows ───────────────────────────────────────────
+    old_color = h._USE_COLOR
+    h._USE_COLOR = False
+    try:
+        now = time.time()
+        mixed_phase = {
+            "phase": "running",
+            "lanes": {
+                "x": {
+                    "phase": "running",
+                    "run_n": 3,
+                    "user": "alice",
+                    "since": now - 120,
+                },
+                "tiktok": {
+                    "phase": "sleeping",
+                    "run_n": 2,
+                    "since": now,
+                    "wake_at": now + 1830,
+                },
+                "instagram": {
+                    "phase": "running",
+                    "run_n": 5,
+                    "user": None,
+                    "since": now - 10,
+                    "quiet_until": now + 7260,
+                },
+            },
+        }
+        rows = h._archiver_lane_rows(mixed_phase, anim=None)
+        ok(len(rows) == 4, "_archiver_lane_rows: mixed lanes returns 4 rows")
+        ok("2/3 lanes scanning" in rows[0] and "phase" in rows[0],
+           "_archiver_lane_rows: header shows 2/3 lanes scanning")
+        ok("instagram  quiet" in rows[1] and "resumes in 2h" in rows[1]
+           and "run #5" in rows[1],
+           "_archiver_lane_rows: instagram quiet row sorted first")
+        ok("tiktok  resting" in rows[2] and "next run in 30m" in rows[2]
+           and "run #2" in rows[2],
+           "_archiver_lane_rows: tiktok resting row sorted second")
+        ok("x/@alice" in rows[3] and "2m ago" in rows[3]
+           and "run #3" in rows[3],
+           "_archiver_lane_rows: x active user row sorted third")
+
+        expired_quiet_phase = {
+            "phase": "running",
+            "lanes": {
+                "x": {
+                    "phase": "running",
+                    "run_n": 1,
+                    "user": None,
+                    "since": now,
+                    "quiet_until": now - 5,
+                },
+            },
+        }
+        rows = h._archiver_lane_rows(expired_quiet_phase, anim=None)
+        ok(len(rows) == 2 and "x  scanning" in rows[1]
+           and "quiet" not in rows[1],
+           "_archiver_lane_rows: expired quiet falls back to scanning")
+
+        resting_phase = {
+            "phase": "sleeping",
+            "wake_at": now + 630,
+            "lanes": {
+                "x": {
+                    "phase": "sleeping",
+                    "run_n": 1,
+                    "since": now,
+                    "wake_at": now + 630,
+                },
+            },
+        }
+        rows = h._archiver_lane_rows(resting_phase, anim=None)
+        ok(len(rows) == 2, "_archiver_lane_rows: all resting returns 2 rows")
+        ok("all lanes resting" in rows[0] and "next run in 10m" in rows[0],
+           "_archiver_lane_rows: header shows all lanes resting with next run")
+        rows = h._archiver_lane_rows(
+            {
+                "phase": "running",
+                "lanes": {
+                    "tiktok": {"phase": "running", "run_n": 2, "user": "bob", "since": now},
+                    "x": {"phase": "stopped", "run_n": 4, "since": now - 150},
+                },
+            },
+            anim=None,
+        )
+        ok("1/2 lanes scanning" in rows[0],
+           "_archiver_lane_rows: stopped lane excluded from running count")
+        ok("x  stopped" in rows[2] and "since 2m ago" in rows[2] and "run #4" in rows[2],
+           "_archiver_lane_rows: stopped lane shows stopped, age, and run")
+    finally:
+        h._USE_COLOR = old_color
 
     print(f"\nALL PASS ({_checks} checks)")
     return 0

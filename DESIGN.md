@@ -68,7 +68,7 @@ State machine: `pending →claim→ sending →ok→ sent` / `→fail→ pending
 | `reconcile.py` | walk disk→register stable files via `register_file`→seed extractor archives; `reconcile_recordings` scans every `core.paths.recording_roots` root (recorder `state_dir` read from the recorder's own `.env`), skipping a missing/unreadable root |
 | `cookies.py` | Firefox cookies.sqlite→Netscape txt (copy-first); cookie-refresh self-heal |
 | `lock_reader.py` | read tiktok soft-lock; **liveness-gated** (self-heals stale lock) |
-| `loop_state.py` | loop phase heartbeat (via core.heartbeat + core.paths) |
+| `loop_state.py` | loop phase heartbeat (via core.heartbeat + core.paths): single-mode `scans` (`write_running`/`scan_done`/`write_sleeping`); lanes-mode `lanes` map via `_lanes` (`lane_running`, `lane_quiet`, `lane_sleeping`, `lane_stopped`, `lane_exit`) |
 | `config.py` | env (core.env) + config.toml |
 | CLI: `start/run/loop`, `stories`, `ingest`, `sort`, `backfill`, `bootstrap`, `reset{failed,uploads,user,all}`, `local`, `cookies`, `config`, auto-{ingest,sort,retry}, `download`, `banned` |
 
