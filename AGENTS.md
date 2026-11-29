@@ -4,7 +4,8 @@ Single agent doc for this repo. Read first. Traps: `CLAUDE.md`. Architecture: `R
 
 ## Findings
 
-None open.
+F30 [medium · 1 · 2026-11-28] archiver/cli.py `_run_lane`: DB-open failure returns before `lane_stopped`, so `ops health` shows no red `stopped` row (verified)
+F31 [low · 1 · 2026-11-28] recorder/config.py: `split_seconds` default 900.0 duplicates `media_prep.DEFAULT_SPLIT_MINUTES` (verified)
 
 ## Commands
 
@@ -87,7 +88,6 @@ None open.
 - ARC bot destructive commands need an inline Yes/No confirm, 60s expiry; read-only and additive run directly (owner, 2026-10-14).
 - Fix dispatcher reconnect wedge (stale Telethon `_ping` kills each reconnect at 60s) and add an `ops health` stall warning (owner, 2026-10-14).
 - ARC bot allowed ids live in suite `.env` as `ARC_BOT_ALLOWED_IDS` (comma list), next to `RECORDER_BOT_API` (owner, 2026-10-14).
-- Fix all F11-F18 via dispatch (owner, 2026-10-14); done in `05d1362` (2026-10-15).
 - During DeepSeek peak (01:00-04:00, 06:00-10:00 UTC weekdays), dispatch falls back to OpenRouter instead of pausing (owner, 2026-10-15).
 - ARC bot lives in `ops` as `ops bot`, unit `com.duy.bot`, stdlib HTTP only, ops keeps zero deps (owner, 2026-10-14).
 - `tools/recover_suite_db.py` is a generic recover/verify/swap; no backup-merge step (owner, 2026-10-09).
@@ -105,11 +105,7 @@ None open.
 - Loop lanes, X fixes, quiet window and bot-detection protocol: decisions live in [Per-platform-loop-lanes-adr.md](Per-platform-loop-lanes-adr.md).
 - X priority re-injection every 4h only: live `.env` `ARCHIVER_PRIORITY_REINJECT_S=14400`, `ARCHIVER_PRIORITY_REINJECT_USERS=0`; code defaults unchanged (owner, 2026-11-28).
 
-- Browser pairing for Instagram keepalive: keep `chrome` as an option, use `firefox` (`INSTAGRAM_BROWSER=firefox`, Playwright Firefox) by default (owner, 2026-11-14).
-- Instagram keepalive pause behavior: run only when active (`download_enabled = true`); skip when `download_enabled = false` (owner, 2026-11-14).
-- Instagram hybrid Playwright + daily cycle: use Playwright Firefox hybrid downloader (`INSTAGRAM_DOWNLOAD_MODE=hybrid`) by default, turn `stories-sweeper` off (`INSTAGRAM_STORIES_INTERVAL=0`), and download 2–3 random unvisited users per local day (`instagram_daily_cycle` in `suite.db` `meta`) until all users finish one cycle before starting a new cycle (owner, 2026-11-14).
-- Daily archiver update via ARC bot: track per-user daily outcomes in `suite.db` `metadata` (`archiver_daily:<platform>`) and have `ops bot` send a daily summary at >= 21:00 local time (`ARC_BOT_DAILY_REPORT_HOUR`) plus `/daily`, listing updated users when `< 10` (owner, 2026-11-14).
-
+- Instagram keepalive, hybrid daily cycle and daily ARC report: decisions live in [Instagram-keep-alive-adr.md](Instagram-keep-alive-adr.md), [Instagram-hybrid-playwright-adr.md](Instagram-hybrid-playwright-adr.md), [Daily-archiver-update-adr.md](Daily-archiver-update-adr.md).
 
 ## Index
 
@@ -124,24 +120,22 @@ None open.
 ## Carryover
 
 ### [Per-platform-loop-lanes-adr.md](Per-platform-loop-lanes-adr.md) - Accepted; Live
-- **Watch:** First quiet pause expected 2026-11-29 01:00-01:30 local per lane; confirm `ops health` shows `quiet` rows and logs show no scans 01-08.
-- **Watch:** X pass time under lanes plus quiet window estimated 17-20h; measure first full X pass after 2026-11-28 19:39 restart.
-- **Next:** Check both Watch lines (quiet pause 2026-11-29 01:00, X pass time).
+- **Watch:** Quiet pause 2026-11-29 01:00-01:30 local per lane; `ops health` must show `quiet` rows, logs no scans 01-08.
+- **Watch:** First full X pass after the 2026-11-28 19:39 restart (all three workers restarted for 876c05a) est. 17-20h; check 2026-11-29 13:00-16:00.
+- **Watch:** 876c05a live: grep archiver/recorder logs for `destination already exists` (media_prep `_unhide`); a hit means a prep name race fired.
+- **Next:** Run the three Watch lines above, then fix F30 and F31 via dispatch.
 - **Seam:** Single mode passes no `quiet_cb`, so `ops health` renders a quiet pause as `scanning <p>/@<user>` with no quiet hint.
 - **Seam:** IG stories lane (`run_stories`) has no quiet check; harmless while sweeper is off, revisit if re-enabled.
 - **Seam:** In `single` mode with `ARCHIVER_MAX_CONCURRENT_PLATFORMS>0`, quiet sleep holds the platform semaphore (default 0 and `lanes` unaffected).
 - **Seam:** `maybe_refresh_instagram_cookies` runs each Instagram lane tick (hourly), rolling `should_refresh_cookies` more often in the 12-48h window (skipped in hybrid mode, live default).
 
-Last audit: 2026-11-28 wrap-up (audited through `db1da35`; 3 new findings).
+Last audit: 2026-11-28 wrap-up (audited through `876c05a`; 2 new findings).
 
-- Audit 2026-10-14 (65ba6fb..HEAD): reconnect wedge and stall-header fixes verified; F11-F18 logged above; fast_upload "new file_id per retry" refuted as stated.
 - Telethon-internal auto-reconnect re-sends the pending ping, so only the manual `_force_reconnect` path needed the `_ping` reset (source read, Telethon 1.45).
-- Reconnect wedge fixed (TriAPI `archiver_reconnect_ping`); `ops health` amber stall header via `recorder_stall_warning` (`archiver_health_stall`); 303 seams.
-- Watch: after a network drop, `reconnected after stall` must NOT be followed by `Automatic reconnection failed` 60s later; not yet seen live.
+- Watch: `reconnected after stall` must NOT be followed by `Automatic reconnection failed` 60s later; bad pattern not seen.
+- 2026-11-28 07:01 failure, reconnect, successful retry is the healthy order.
 - Watch: first video upload over 60s after a reconnect must complete; if `Automatic reconnection failed` returns 60s after `reconnected`, F9 is not closed.
-- Incident 2026-10-14: queue stalled 6h (19970609bun, rhmn1999 videos; uploads over 60s failed `Cannot send requests while disconnected`) until `ops restart dispatcher` 13:49; both sent.
 - Watch: `_drain_with_stop_grace` and live `retry_after` backoff not yet seen live; shutdown disconnect logs: grep `disconnect timed out after` in `dispatcher.out.log`.
-- F11-F22 fixed (`05d1362`, `fe5303c`); dispatcher and bot restarted 2026-10-15 06:12 PDT, healthy.
 
 ### ARC bot (P1 live 2026-10-14, P2 live 2026-10-15 in 5aaa19a)
 - P1 (ab9f425): `ops bot` = `com.duy.bot`, `KillMode=process`; state in `$CONFIG/archiver-suite/bot/` (offset, reports, sent ledger).
