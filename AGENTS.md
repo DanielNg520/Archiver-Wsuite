@@ -126,6 +126,7 @@ F28 [low · 1 · 2026-11-28] recorder/config.py `split_seconds`: re-warns every 
 ### [Per-platform-loop-lanes-adr.md](Per-platform-loop-lanes-adr.md) - Accepted; Live
 - **Watch:** First quiet pause expected 2026-11-29 01:00-01:30 local per lane; confirm `ops health` shows `quiet` rows and logs show no scans 01-08.
 - **Watch:** X pass time under lanes plus quiet window estimated 17-20h; measure first full X pass after 2026-11-28 18:58 restart.
+- **Next:** Check both lanes' Watch lines (quiet pause 2026-11-29 01:00, X pass time), then verify F27 and F28, and fix verified ones via TriAPI dispatch.
 - **Seam:** Single mode passes no `quiet_cb`, so `ops health` renders a quiet pause as `scanning <p>/@<user>` with no quiet hint.
 - **Seam:** IG stories lane (`run_stories`) has no quiet check; harmless while sweeper is off, revisit if re-enabled.
 - **Seam:** In `single` mode with `ARCHIVER_MAX_CONCURRENT_PLATFORMS>0`, quiet sleep holds the platform semaphore (default 0 and `lanes` unaffected).
