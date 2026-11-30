@@ -118,10 +118,9 @@ Single agent doc for this repo. Read first. Traps: `CLAUDE.md`. Architecture: `R
 ## Carryover
 
 ### [Per-platform-loop-lanes-adr.md](Per-platform-loop-lanes-adr.md) - Accepted; Live
-- **Watch:** Quiet pause 2026-11-29 01:00-01:30 local per lane; `ops health` must show `quiet` rows, logs no scans 01-08.
-- **Watch:** First full X pass after the 2026-11-28 20:10 archiver restart est. 17-20h; check 2026-11-29 13:10-16:10.
+- **Watch:** X pass after 2026-11-28 20:10 restart (about 44h): check for `[x] run #1 ✓ ok` around 2026-11-30 16:00-20:00; pass if under 53-56h single-mode baseline.
 - **Watch:** 876c05a live: grep archiver/recorder logs for `destination already exists` (media_prep `_unhide`); a hit means a prep name race fired.
-- **Next:** Owner and Claude run the three Watch lines above together, 2026-11-29 afternoon (owner, 2026-11-28).
+- **Next:** Run the two Watch lines above on 2026-11-30 evening.
 - **Seam:** Single mode passes no `quiet_cb`, so `ops health` renders a quiet pause as `scanning <p>/@<user>` with no quiet hint.
 - **Seam:** IG stories lane (`run_stories`) has no quiet check; harmless while sweeper is off, revisit if re-enabled.
 - **Seam:** In `single` mode with `ARCHIVER_MAX_CONCURRENT_PLATFORMS>0`, quiet sleep holds the platform semaphore (default 0 and `lanes` unaffected).
