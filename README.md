@@ -233,12 +233,14 @@ actually confirmed delivered. What actually makes a re-scan incremental is the
 per-user **extractor archive** (gallery-dl sqlite / yt-dlp txt), which skips
 re-downloading anything already fetched — the `date-min` we pass is a no-op for
 the Twitter/Instagram extractors (they never read it). To stop the *walk* as
-well as the *download*, X sets gallery-dl `skip=abort:N` (`X_ABORT_AFTER`,
-default 20): the timeline is newest-first, so once the walk crosses `N`
-consecutive already-archived files it aborts instead of paging the user's whole
-history — turning the supplemental `/with_replies` pass from a full-timeline
-crawl into a near-frontier stop, with no media lost. It only engages when a
-`date_floor` exists, so a first run / `--full-history` still walks fully. IG is
+well as the *download*, X runs `/media` (`replies: true`, user's reply media)
+every pass with `skip=abort:N` (`X_ABORT_AFTER`, default 20): `N` consecutive
+archived files abort `/media` near the frontier. It only engages when a
+`date_floor` exists, so a first run / `--full-history` still walks fully.
+`skip=abort:N` does not bound `/with_replies` (text replies and `post-filter`
+author-filtered parent tweets write no files/sidecars; `image-filter` drops
+reaction GIFs), so `/with_replies` runs first run, then every random 30-45
+days (`x_deepwalk:<user>`, `X_DEEP_WALK_DAYS`, default 30, 0 = every pass). IG is
 deliberately left without it (no second pass; its 0-new passes already finish in
 ~2 min). While the recorder is actively recording TikTok, the archiver skips the
 TikTok *download* step (it reads the recorder's lockfile); uploads of existing

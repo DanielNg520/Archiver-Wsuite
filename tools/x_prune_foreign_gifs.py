@@ -21,6 +21,10 @@ should never have kept —
      `--gifs` (skipped by default because it ffprobes every mp4 and is a
      heuristic — a genuinely silent short clip is a possible false positive).
 
+  3. Lone foreign SIDECARS — post-level `{date}_{tweet_id}_None.json` JSON of
+     other accounts' parent tweets whose media was filtered out (no DB row,
+     no media sibling). Opt-in with `--sidecars`.
+
 DB-driven (per the operator's request): iterates `items` rows with platform='x'
 (the foreign parents were all registered under the target username by
 _register_new_files before the fix). For each hit it deletes the file through
@@ -39,6 +43,8 @@ Usage (from repo root):
     PYTHONPATH="core" python3 -m tools.x_prune_foreign_gifs --apply
     PYTHONPATH="core" python3 -m tools.x_prune_foreign_gifs --apply --gifs
     PYTHONPATH="core" python3 -m tools.x_prune_foreign_gifs --apply --user someguy
+    PYTHONPATH="core" python3 -m tools.x_prune_foreign_gifs --sidecars            # dry-run
+    PYTHONPATH="core" python3 -m tools.x_prune_foreign_gifs --sidecars --apply
 """
 
 from __future__ import annotations
@@ -106,6 +112,83 @@ def _is_audioless_mp4(file_path: str) -> bool:
     return "video" in kinds and "audio" not in kinds
 
 
+def _prune_sidecars(args, db, guard, author_cache) -> int:
+    sql = "SELECT DISTINCT username, file_path FROM items WHERE platform='x'"
+    params: tuple = ()
+    if args.user:
+        sql += " AND username=?"
+        params = (args.user,)
+    rows = db.conn.execute(sql, params).fetchall()
+
+    dirs_by_user = {Path(r["file_path"]).parent: r["username"] for r in rows}
+
+    dirs = 0
+    skipped_users: set[str] = set()
+    plan: list[tuple[str, Path]] = []
+    for d, username in dirs_by_user.items():
+        if not args.ignore_safebrake and guard.is_protected("x", username):
+            skipped_users.add(username)
+            continue
+        try:
+            names = os.listdir(d)
+        except OSError:
+            continue
+        dirs += 1
+        user_lower = username.lower()
+        non_json = [n for n in names if not n.endswith(".json")]
+        for name in names:
+            if not name.endswith("_None.json"):
+                continue
+            prefix = name[:-len("None.json")]
+            if any(n.startswith(prefix) for n in non_json):
+                continue
+            path = d / name
+            author = _sidecar_author(path, author_cache)
+            if author is not None and author != user_lower:
+                plan.append((username, path))
+
+    total_bytes = 0
+    per_user: dict[str, int] = defaultdict(int)
+    for username, path in plan:
+        try:
+            total_bytes += os.path.getsize(path)
+        except OSError:
+            pass
+        per_user[username] += 1
+
+    mode = "APPLY" if args.apply else "DRY-RUN"
+    print(f"{mode}: scanned {dirs} X folder(s); "
+          f"{len(plan)} lone foreign sidecar(s) to delete.")
+    print(f"  total size: {total_bytes/1_048_576:.1f} MB")
+    if skipped_users:
+        print(f"  protected: skipped {len(skipped_users)} user(s) (safebrake).")
+    if per_user:
+        top = sorted(per_user.items(), key=lambda kv: -kv[1])[:10]
+        print("  top users:", ", ".join(f"@{u}:{n}" for u, n in top))
+
+    if not args.apply:
+        print("\nSample (first 15):")
+        for username, path in plan[:15]:
+            print(f"  @{username}  {path.name}")
+        print("\nRe-run with --apply to delete.")
+        db.close()
+        return 0
+
+    deleted = failed = 0
+    for _username, path in plan:
+        try:
+            path.unlink()
+            deleted += 1
+        except OSError:
+            failed += 1
+
+    print(f"\nDone: deleted {deleted} sidecar(s).")
+    if failed:
+        print(f"  failed to delete {failed} sidecar(s).")
+    db.close()
+    return 0
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(
         description="Remove foreign-author X media (and, with --gifs, reaction GIFs).")
@@ -113,6 +196,9 @@ def main() -> int:
                     help="Actually delete (default: dry-run).")
     ap.add_argument("--gifs", action="store_true",
                     help="Also remove reaction GIFs (audio-less mp4, ffprobe heuristic).")
+    ap.add_argument("--sidecars", action="store_true",
+                    help="Instead of media rows, remove lone foreign-author "
+                         "`_None.json` sidecars (no media sibling).")
     ap.add_argument("--user", default=None,
                     help="Restrict to a single X username.")
     ap.add_argument("--ignore-safebrake", action="store_true",
@@ -125,6 +211,9 @@ def main() -> int:
     db = ItemStore.open(args.db)
     guard = DeletionGuard(PolicyStore())
     author_cache: dict = {}
+
+    if args.sidecars:
+        return _prune_sidecars(args, db, guard, author_cache)
 
     sql = ("SELECT id, username, file_path, status FROM items "
            "WHERE platform='x'")

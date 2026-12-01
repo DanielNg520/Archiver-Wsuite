@@ -71,6 +71,10 @@ Status: Accepted (owner, 2026-11-28); L1-L5 live since archiver restart 2026-11-
 - Per-platform loop lanes, no cross-platform barrier (owner, 2026-11-16).
 - X priority re-injection every 4h only via live `.env`; code defaults unchanged (owner, 2026-11-28).
 - X dead-account retirement and skip-gap-after-instant-error ship inside this ADR as one plan (owner, 2026-11-28).
+- F32: one live simulate probe (@pec_pal, /media with `replies: true`, X pacing) allowed while the X lane runs (owner, 2026-11-30).
+- F32 fix: `/media` pass sets `replies: true`; author check moves to `post-filter`; `/with_replies` runs on first run, then every 30-45 days per user via meta `x_deepwalk:<user>`, knob `X_DEEP_WALK_DAYS` (0 = every pass) (owner, 2026-11-30).
+- F32 deploy waits for the 2026-12-01 X pass watch reading (owner, 2026-11-30).
+- Delete lone foreign-author X JSON sidecars via `x_prune_foreign_gifs --sidecars --ignore-safebrake`, one run, safebrake config unchanged (owner, 2026-11-30).
 - X account is age-verified; "User is age-restricted" (reason "Suspended") is not treated as gone (owner, 2026-11-28).
 - Quiet window `01-08` local, chosen purely to counter bot detection by mimicking human sleep; network speed is not a factor (owner, 2026-11-28).
 - Defaults approved: lanes on by default, Instagram hourly tick, X 3-strike not-found retirement (owner, 2026-11-28).

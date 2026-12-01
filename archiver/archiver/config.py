@@ -169,6 +169,10 @@ class Pacing:
         first run or a --full-history re-arm has no date floor, so it's left to
         walk fully. 0 disables. yt-dlp platforms (TikTok) ignore this — their
         equivalent is break_on_existing.
+      - deep_walk_days: X only. The `/with_replies` walk is a deep backfill
+        (abort:N rarely fires there because text replies and filtered parent
+        tweets write no files). It runs on a user's first run, then once per
+        random 1.0-1.5 x N days per user. 0 = every pass.
       - quiet_hours: `(start, end)` local hour window (0–23, may wrap midnight)
         during which scanning pauses to mimic human sleep, or None to disable.
     """
@@ -181,6 +185,7 @@ class Pacing:
     user_gap_min:      float
     user_gap_max:      float
     abort_after:       int = 20
+    deep_walk_days:    int = 30
     quiet_hours:       tuple[int, int] | None = None
 
     @classmethod
@@ -199,6 +204,7 @@ class Pacing:
             user_gap_min      = _optf(f"{p}_USER_GAP_MIN",      defaults.user_gap_min),
             user_gap_max      = _optf(f"{p}_USER_GAP_MAX",      defaults.user_gap_max),
             abort_after       = _opti(f"{p}_ABORT_AFTER",       defaults.abort_after),
+            deep_walk_days    = _opti(f"{p}_DEEP_WALK_DAYS",    defaults.deep_walk_days),
             quiet_hours       = _opt_hours(f"{p}_QUIET_HOURS",  defaults.quiet_hours),
         )
 

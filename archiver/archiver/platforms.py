@@ -546,7 +546,7 @@ class XPlatform(Platform):
             ),
             "image-quality": "orig",
             "retweets":  False,
-            "replies":   False,
+            "replies":   True,
             "quoted":    False,
             "videos":    True,
             "filename":       "{date:%Y%m%d}_{tweet_id}_{num}.{extension}",
@@ -567,27 +567,20 @@ class XPlatform(Platform):
             "sleep-request": [pace.sleep_request_min, pace.sleep_request_max],
             "sleep-429":     pace.sleep_429,
             "retries":       pace.retries,
-            # Keep ONLY media actually authored by @username. The /with_replies
-            # pass (below) renders full conversation threads, so gallery-dl drags
-            # in the PARENT tweets the user replied to — media posted by OTHER
-            # accounts. Those parents aren't replies/retweets/quotes, so the
-            # retweets/replies/quoted switches never catch them; an author filter
-            # does. Also drop reaction GIFs: the X GIF picker (Tenor/Giphy) uploads
-            # land as media type 'animated_gif', never original content. Filtered
-            # files are never written to the archive, so this can't poison the
-            # incremental frontier or the skip=abort early-stop.
-            "image-filter": (
-                f"author['name'].lower() == {username.lower()!r} "
-                f"and type != 'animated_gif'"
-            ),
+            # post-filter keeps only posts authored by @username (drops
+            # conversation parents from other accounts, and their JSON
+            # sidecars); image-filter drops reaction GIFs (X GIF picker
+            # uploads, media type animated_gif).
+            "post-filter":  f"author['name'].lower() == {username.lower()!r}",
+            "image-filter": "type != 'animated_gif'",
         }
         if date_min_ts:
             extractor_cfg["date-min"] = date_min_ts
             # Early-stop the newest-first walk once it crosses into the archived
             # backlog: after `abort_after` consecutive already-archived files
             # gallery-dl raises StopExtraction (swallowed inside job.run()), so
-            # both the /media and /with_replies passes stop near the frontier
-            # instead of paging the whole timeline. Gated on date_min_ts so a
+            # the /media pass stops near the frontier, while the rare
+            # /with_replies backfill may walk deep. Gated on date_min_ts so a
             # first run / --full-history (no floor) still walks fully. `date-min`
             # itself is a no-op for the Twitter extractor — the archive is what
             # actually makes this incremental.
@@ -597,13 +590,15 @@ class XPlatform(Platform):
         detector = _ExtractorErrorDetector(
             auth_signals=("AuthRequired", "AuthenticationError", "401", "403"))
 
-        def _run(url: str) -> None:
+        def _run(url: str) -> bool:
             try:
                 job = gallery_dl.job.DownloadJob(url)
                 job.run()
+                return True
             except gallery_dl.exception.AuthenticationError as e:
                 detector.auth_failed = True
                 log.error("  gallery-dl auth error: %s", e)
+                return False
             except Exception as e:
                 # gallery-dl raises NotFoundError for a gone profile; classify
                 # it (and any auth/gone wording) the same way logged lines are.
@@ -613,6 +608,21 @@ class XPlatform(Platform):
                 else:
                     detector.note(str(e))
                 log.error("  gallery-dl error for %s: %s", url, e)
+                return False
+
+        deepwalk_key = f"x_deepwalk:{username}"
+        days = pace.deep_walk_days
+        now = time.time()
+        meta = db.meta_get(deepwalk_key)
+        if days <= 0 or not date_min_ts or meta is None:
+            due = True
+        else:
+            try:
+                due = float(meta) <= now
+            except ValueError:
+                due = True
+
+        next_deepwalk: str | None = None
 
         # Serialize the global gallery_dl.config critical section (see _GDL_LOCK).
         # Both X passes run under one lock hold; released before the next user.
@@ -622,16 +632,21 @@ class XPlatform(Platform):
                 gallery_dl.config.set(("extractor", "twitter"), key, value)
 
             with _sniff_extractor_logs(detector, "twitter"):
-                # Pass 1: the media timeline (original-tweet media only).
+                # Pass 1: the media timeline (incl. the user's own replies).
                 log.info("  gallery-dl → @%s (media)", username)
                 _run(f"https://x.com/{username}/media")
 
-                # Pass 2: supplemental with-replies timeline to capture media the
-                # user posted in reply tweets. Text-only replies yield no files;
-                # the shared archive dedups anything already fetched in pass 1.
-                gallery_dl.config.set(("extractor", "twitter"), "replies", True)
-                log.info("  gallery-dl → @%s (replies)", username)
-                _run(f"https://x.com/{username}/with_replies")
+                # Pass 2: rare deep backfill via /with_replies; the shared
+                # archive dedups anything already fetched in pass 1.
+                if due:
+                    log.info("  gallery-dl → @%s (replies)", username)
+                    ok = _run(f"https://x.com/{username}/with_replies")
+                    if ok and days > 0:
+                        next_deepwalk = str(
+                            int(now + random.uniform(days, days * 1.5) * 86400)
+                        )
+                else:
+                    log.info("  replies deep walk not due for @%s", username)
 
         # Auth failure takes precedence: it's recoverable, so never retire an
         # account when the real problem is our own expired cookies.
@@ -641,6 +656,9 @@ class XPlatform(Platform):
             )
         if detector.account_gone:
             raise AccountGoneError(detector.gone_reason or "account not found")
+
+        if next_deepwalk is not None:
+            db.meta_set(deepwalk_key, next_deepwalk)
 
         new = _register_new_files(self.name, username, user_dir, before, db)
         self._record_notfound_outcome(detector.not_found, new)

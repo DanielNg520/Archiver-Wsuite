@@ -121,7 +121,8 @@ F32 [medium · 1 · 2026-11-30] archiver/platforms.py X `download`: `with_replie
 ### [Per-platform-loop-lanes-adr.md](Per-platform-loop-lanes-adr.md) - Accepted; Live
 - **Watch:** X pass after 2026-11-28 20:10 restart: check `[x] run #1 ✓ ok` around 2026-12-01 midday; pass if under about 70h (baseline plus two quiet nights).
 - **Watch:** 876c05a live: grep archiver/recorder logs for `destination already exists` (media_prep `_unhide`); a hit means a prep name race fired.
-- **Next:** New session: F32 design task (gallery-dl Twitter options: date or page cap, search query, rarer replies pass) (owner, 2026-11-30).
+- **Next:** After the 2026-12-01 X watch reading: `ops restart archiver` (gate on `ops health`), deploying F32; then re-baseline the X pass.
+- **Watch:** F32 live: from the second X pass after deploy, logs show `replies deep walk not due`; delete the F32 Findings line once confirmed.
 - **Next:** Run the two Watch lines above on 2026-12-01 midday.
 - **Seam:** Single mode passes no `quiet_cb`, so `ops health` renders a quiet pause as `scanning <p>/@<user>` with no quiet hint.
 - **Seam:** IG stories lane (`run_stories`) has no quiet check; harmless while sweeper is off, revisit if re-enabled.
