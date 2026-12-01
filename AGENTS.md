@@ -121,13 +121,14 @@ F32 [medium · 1 · 2026-11-30] archiver/platforms.py X `download`: `with_replie
 ### [Per-platform-loop-lanes-adr.md](Per-platform-loop-lanes-adr.md) - Accepted; Live
 - **Watch:** X pass after 2026-11-28 20:10 restart: check `[x] run #1 ✓ ok` around 2026-12-01 midday; pass if under about 70h (baseline plus two quiet nights).
 - **Watch:** 876c05a live: grep archiver/recorder logs for `destination already exists` (media_prep `_unhide`); a hit means a prep name race fired.
-- **Next:** Run the two Watch lines above on 2026-12-01 midday; design a fix for F32.
+- **Next:** New session: F32 design task (gallery-dl Twitter options: date or page cap, search query, rarer replies pass) (owner, 2026-11-30).
+- **Next:** Run the two Watch lines above on 2026-12-01 midday.
 - **Seam:** Single mode passes no `quiet_cb`, so `ops health` renders a quiet pause as `scanning <p>/@<user>` with no quiet hint.
 - **Seam:** IG stories lane (`run_stories`) has no quiet check; harmless while sweeper is off, revisit if re-enabled.
 - **Seam:** In `single` mode with `ARCHIVER_MAX_CONCURRENT_PLATFORMS>0`, quiet sleep holds the platform semaphore (default 0 and `lanes` unaffected).
 - **Seam:** `maybe_refresh_instagram_cookies` runs each Instagram lane tick (hourly), rolling `should_refresh_cookies` more often in the 12-48h window (skipped in hybrid mode, live default).
 
-Last audit: 2026-11-28 wrap-up (audited through `de13b41`; 0 new findings).
+Last audit: 2026-11-30 wrap-up (audited through `89cd527`; 1 new finding).
 
 - Telethon-internal auto-reconnect re-sends the pending ping, so only the manual `_force_reconnect` path needed the `_ping` reset (source read, Telethon 1.45).
 - Watch: `reconnected after stall` must NOT be followed by `Automatic reconnection failed` 60s later; bad pattern not seen.
