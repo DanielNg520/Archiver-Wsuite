@@ -4,6 +4,7 @@ Single agent doc for this repo. Read first. Traps: `CLAUDE.md`. Architecture: `R
 
 ## Findings
 
+F32 [medium · 1 · 2026-11-30] archiver/platforms.py X `download`: `with_replies` pages deep history; `skip=abort:N` counts only archived files, never text replies or filtered parents (verified)
 
 ## Commands
 
@@ -118,9 +119,9 @@ Single agent doc for this repo. Read first. Traps: `CLAUDE.md`. Architecture: `R
 ## Carryover
 
 ### [Per-platform-loop-lanes-adr.md](Per-platform-loop-lanes-adr.md) - Accepted; Live
-- **Watch:** X pass after 2026-11-28 20:10 restart (about 44h): check for `[x] run #1 ✓ ok` around 2026-11-30 16:00-20:00; pass if under 53-56h single-mode baseline.
+- **Watch:** X pass after 2026-11-28 20:10 restart: check `[x] run #1 ✓ ok` around 2026-12-01 midday; pass if under about 70h (baseline plus two quiet nights).
 - **Watch:** 876c05a live: grep archiver/recorder logs for `destination already exists` (media_prep `_unhide`); a hit means a prep name race fired.
-- **Next:** Run the two Watch lines above on 2026-11-30 evening.
+- **Next:** Run the two Watch lines above on 2026-12-01 midday; design a fix for F32.
 - **Seam:** Single mode passes no `quiet_cb`, so `ops health` renders a quiet pause as `scanning <p>/@<user>` with no quiet hint.
 - **Seam:** IG stories lane (`run_stories`) has no quiet check; harmless while sweeper is off, revisit if re-enabled.
 - **Seam:** In `single` mode with `ARCHIVER_MAX_CONCURRENT_PLATFORMS>0`, quiet sleep holds the platform semaphore (default 0 and `lanes` unaffected).

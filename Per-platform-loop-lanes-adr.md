@@ -47,7 +47,7 @@ Status: Accepted (owner, 2026-11-28); L1-L5 live since archiver restart 2026-11-
 - **Q1 enforcement:** `_scan` (`orchestrator.py:839`) checks before each user; inside the window it sleeps until window end plus a random 0-30 min, in both loop modes.
 - **Q1 edges:** Window start also gets a random 0-30 min offset each day, so pauses never begin on a fixed clock.
 - **Q1 heartbeat:** `_scan` calls `on_quiet(platform, until)` (threaded like `on_platform_done` via `cmd_run` `quiet_cb`); lanes invoke `lane_quiet` setting `quiet_until`, while single mode passes no `quiet_cb`.
-- **Q1 cost:** About 7h less scan time per day; single-mode baseline 53-56h, lanes X pass projects about 44h (64/150 users in 20h, with priority rescans).
+- **Q1 cost:** About 7h less scan time per day; single-mode baseline 53-56h without quiet, so lanes X pass expected about 60-70h; `with_replies` dominates (F32).
 
 ## Bot-detection protocol
 
