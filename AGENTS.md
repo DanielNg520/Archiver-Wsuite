@@ -4,8 +4,6 @@ Single agent doc for this repo. Read first. Traps: `CLAUDE.md`. Architecture: `R
 
 ## Findings
 
-F35 [medium · 2 · 2026-12-03→2026-12-04] core media_prep: a failed split retries every sweep with no backoff (verified)
-  F35 fix: see Carryover step 2. Split integrity rules live in the local-only `~/Documents/Coding/autosplitter` `AGENTS.md`.
 F36 [medium · 1 · 2026-12-04] archiver/config.py `refreshed`: one raising block (X user/download enabled without X creds, malformed config.toml) fails every lane run and skips roster restart (verified)
   F36 effect: lanes bail at `max_fails`; restart fails in `Config.load`, crash-looping all platforms; `.env` never re-read. Fix: isolate per-platform block errors in `_build_platform_blocks`.
 F37 [medium · 1 · 2026-12-04] orchestrator.py `_run_one_platform`: `users`/`prio_set`/`deleting` snapshot at walk start; retired priority user rescanned each re-injection, overwriting `banned` result (verified, simulated)
@@ -73,6 +71,9 @@ F38 [medium · 1 · 2026-12-04] platforms.py `_record_notfound_outcome`: 5th adj
 - Same-user recorder rows go up as one album per claim even with `BatchPolicy.SIZE_KEY` 1.
 - Archiver groups under min batch (10) wait up to 168h (`BatchPolicy.DEFAULT_WAIT_H`); hours without sends with pending rows is normal.
 - Seam: concurrent conversions of different sources sharing a stem have a check-then-rename race (per-source prep lock); accepted, rare.
+- Failed splits back off per source (15 min, doubling, 24h cap) in `locks_dir/prep-<key>.backoff`; a size or mtime change resets it.
+- In backoff, `prepare` returns `failed("split backoff: …")`, `split_for_upload` returns None, `recover_oversize_failed` skips the row without using its split slot.
+- Split integrity rules live in the local-only `~/Documents/Coding/autosplitter` `AGENTS.md`.
 
 ## Known tech debt
 
@@ -132,10 +133,7 @@ F38 [medium · 1 · 2026-12-04] platforms.py `_record_notfound_outcome`: 5th adj
 ## Carryover
 
 ### [Per-platform-loop-lanes-adr.md](Per-platform-loop-lanes-adr.md) - Accepted; Live
-- **Next:** Fresh session runs approved plan steps 2-6: F35 backoff, F36, F37, F38, close-out (owner, 2026-12-04).
-- **Step 2:** growing retry delay inside `media_prep.prepare`, recorded in the per-source prep lock file, reset when the source changes.
-- **Step 2 also:** `media_prep._cleanup_split_debris` globs the unescaped stem and skips hidden parts, so bracketed names keep debris.
-- **Trap:** `orphaned.py` memoizes prep failure by mtime (never retries); `reconcile.py`, recorder `enqueue.py`/`startup_sweep.py` keep none. Check each caller's delayed-result handling first.
+- **Next:** approved plan steps 3-6: F36, F37, F38, close-out (owner, 2026-12-04).
 - **Steps 3-5 tests:** extend `_selftest_roster_refresh` (missing X creds, malformed TOML), `_selftest_orchestrator` (mid-walk ban/remove), `_selftest_x_notfound` (5 and 7 dead, dead session).
 - **Step 6:** seams, selftests, `/code-review`, restart archiver (dispatcher if it loads changed code); restart recorder only when not recording.
 - **Seam:** splitter edits are imported lazily from the sibling checkout; a process that already split keeps old code until restarted.

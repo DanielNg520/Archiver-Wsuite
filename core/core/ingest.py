@@ -397,6 +397,8 @@ def recover_oversize_failed(store, *, max_splits: int = 1) -> int:
                          "id=%d", path.name, row.id)
                 recovered += 1
             continue
+        if media_prep.split_backoff_wait(path) > 0:
+            continue                 # earlier split failed; in backoff, no slot
         if splits >= max_splits:
             continue                             # next sweep takes the next one
         splits += 1

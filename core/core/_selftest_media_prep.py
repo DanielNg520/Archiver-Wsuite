@@ -12,12 +12,15 @@ Requires ffmpeg/ffprobe on PATH and the AutoSplitter sibling checkout (for the
 split test); both are part of the suite's normal toolchain.
 """
 
+import json
 import os
 import re
 import subprocess
 import sys
 import tempfile
+import time
 from pathlib import Path
+from types import SimpleNamespace
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
@@ -613,6 +616,146 @@ def test_split_seconds_from_minutes() -> None:
     check(ssfm(False) == 900.0, "False falls back to the default")
 
 
+def test_split_backoff(tmp: Path) -> None:
+    print("\n── media_prep split backoff ──")
+    if media_prep._load_run_split() is None:
+        print("  (AutoSplitter not found — skipping split backoff test)")
+        return
+    src = tmp / "backoff.mp4"
+    make_video(src, seconds=20, vcodec="libx264", acodec="aac",
+               bitrate="300k", gop=10)
+    size = src.stat().st_size
+    os.environ["ARCHIVER_TG_MAX_UPLOAD_BYTES"] = str(size // 3)
+    os.environ["ARCHIVER_SPLIT_CHUNK_BYTES"] = str(size // 3)
+    calls: list[Path] = []
+    orig_split = media_prep._split
+
+    def fake_split(to_split: Path, *args, **kwargs) -> list[Path] | None:
+        calls.append(to_split)
+        return None
+
+    media_prep._split = fake_split
+    try:
+        res_a = media_prep.prepare(src)
+        wait_a = media_prep.split_backoff_wait(src)
+        bf_path = media_prep._split_backoff_path(src)
+        check(not res_a.ok, "failed split: prepare() returns ok=False")
+        check(len(calls) == 1, "failed split: _split called once")
+        check(850 < wait_a <= 900,
+              f"failed split: backoff wait in (850, 900] (got {wait_a:.1f})")
+        data_a = json.loads(bf_path.read_text(encoding="utf-8"))
+        check(data_a.get("failures") == 1,
+              f"failed split: backoff JSON failures == 1 (got {data_a.get('failures')})")
+
+        res_b = media_prep.prepare(src)
+        check(not res_b.ok and (res_b.error or "").startswith("split backoff:"),
+              "while in backoff: prepare() returns ok=False with 'split backoff:' error")
+        check(len(calls) == 1, "while in backoff: prepare() does not call _split")
+
+        res_c = media_prep.split_for_upload(src)
+        check(res_c is None, "while in backoff: split_for_upload() returns None")
+        check(len(calls) == 1,
+              "while in backoff: split_for_upload() does not call _split")
+
+        data_a["until"] = time.time() - 1
+        bf_path.write_text(json.dumps(data_a), encoding="utf-8")
+        res_d = media_prep.prepare(src)
+        wait_d = media_prep.split_backoff_wait(src)
+        data_d = json.loads(bf_path.read_text(encoding="utf-8"))
+        check(not res_d.ok and len(calls) == 2,
+              "after backoff expiry: prepare() retries _split (calls == 2)")
+        check(data_d.get("failures") == 2,
+              f"second failed split: backoff JSON failures == 2 (got {data_d.get('failures')})")
+        check(1750 < wait_d <= 1800,
+              f"second failed split: backoff wait doubled to (1750, 1800] (got {wait_d:.1f})")
+
+        st = src.stat()
+        os.utime(src, ns=(st.st_atime_ns, st.st_mtime_ns + 1_000_000_000))
+        check(media_prep.split_backoff_wait(src) == 0.0,
+              "mtime change clears split backoff (wait == 0.0)")
+
+        media_prep._split = orig_split
+        res_f = media_prep.prepare(src)
+        check(res_f.ok and res_f.transformed and len(res_f.outputs) >= 2,
+              f"after reset: real split succeeds with {len(res_f.outputs)} parts")
+        check(not bf_path.exists(), "successful split removes backoff file")
+        for p in res_f.outputs:
+            media_prep._unlink(p)
+    finally:
+        media_prep._split = orig_split
+        del os.environ["ARCHIVER_TG_MAX_UPLOAD_BYTES"]
+        del os.environ["ARCHIVER_SPLIT_CHUNK_BYTES"]
+
+
+def test_cleanup_split_debris(tmp: Path) -> None:
+    print("\n── media_prep _cleanup_split_debris ──")
+    folder = tmp / "debris"
+    folder.mkdir(parents=True)
+    src = folder / "a[1].mp4"
+    src.write_bytes(b"x")
+
+    removed = [
+        folder / "a[1]_part001.mp4",
+        folder / ".a[1]_part002.mp4",
+        folder / "a[1]_segments.txt",
+        folder / ".a[1]_segments.txt",
+    ]
+    kept = [
+        folder / "a[1]_party.mp4",
+        folder / "a1_part001.mp4",
+    ]
+    for p in (*removed, *kept):
+        p.write_bytes(b"x")
+
+    media_prep._cleanup_split_debris(src)
+
+    for p in removed:
+        check(not p.exists(), f"debris removed: {p.name}")
+    for p in kept:
+        check(p.exists(), f"non-debris survived: {p.name}")
+
+
+def test_recover_oversize_skips_backoff(tmp: Path) -> None:
+    print("\n── ingest.recover_oversize_failed skips backoff ──")
+    from core import ingest
+
+    folder = tmp / "recover"
+    folder.mkdir(parents=True)
+    stuck = folder / "stuck.mp4"
+    nxt = folder / "next.mp4"
+    stuck.write_bytes(b"x" * 2000)
+    nxt.write_bytes(b"x" * 2000)
+
+    rows = [
+        SimpleNamespace(id=1, file_path=str(stuck),
+                        last_error=f"x {ingest._OVERSIZE_ERROR_SIG} y"),
+        SimpleNamespace(id=2, file_path=str(nxt),
+                        last_error=f"x {ingest._OVERSIZE_ERROR_SIG} y"),
+    ]
+    store = SimpleNamespace(list_items=lambda **kw: rows,
+                            rearm_failed=lambda i: False)
+    tried: list[Path] = []
+
+    orig_wait = media_prep.split_backoff_wait
+    orig_split_for_upload = media_prep.split_for_upload
+    os.environ["ARCHIVER_TG_MAX_UPLOAD_BYTES"] = "1000"
+    media_prep.split_backoff_wait = lambda p: 600.0 if Path(p) == stuck else 0.0
+
+    def fake_split_for_upload(p: Path, *args, **kwargs):
+        tried.append(Path(p))
+        return None
+
+    media_prep.split_for_upload = fake_split_for_upload
+    try:
+        ingest.recover_oversize_failed(store, max_splits=1)
+    finally:
+        media_prep.split_backoff_wait = orig_wait
+        media_prep.split_for_upload = orig_split_for_upload
+        del os.environ["ARCHIVER_TG_MAX_UPLOAD_BYTES"]
+
+    check(tried == [nxt], "row in backoff takes no split slot; next row is tried")
+
+
 def main() -> None:
     print("media_prep self-test")
     with tempfile.TemporaryDirectory() as d:
@@ -629,6 +772,9 @@ def main() -> None:
         test_convert_never_clobbers(tmp)
         test_streamable_temp_hidden(tmp)
         test_kill_between_convert_and_split(tmp)
+        test_split_backoff(tmp)
+        test_cleanup_split_debris(tmp)
+        test_recover_oversize_skips_backoff(tmp)
     test_clean_upload_name()
     test_split_seconds_from_minutes()
     print(f"\nALL PASS ({_checks} checks)")

@@ -47,12 +47,14 @@ from __future__ import annotations
 import contextlib
 import glob
 import hashlib
+import json
 import logging
 import math
 import os
 import shutil
 import subprocess
 import sys
+import time
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -578,9 +580,13 @@ def _segment_parts(src: Path) -> list[Path]:
 def _cleanup_split_debris(src: Path) -> None:
     """Remove a failed split's partial parts + segment list so a retry (or the
     next sweep) starts clean and nothing half-written gets enqueued."""
-    for stray in src.parent.glob(f"{src.stem}_part*"):
-        _unlink(stray)
+    stem = glob.escape(src.stem)
+    # Published parts and AutoSplitter's hidden in-progress parts alike.
+    for pattern in (f"{stem}_part[0-9][0-9][0-9]*", f".{stem}_part[0-9][0-9][0-9]*"):
+        for stray in src.parent.glob(pattern):
+            _unlink(stray)
     _unlink(src.parent / f"{src.stem}_segments.txt")
+    _unlink(src.parent / f".{src.stem}_segments.txt")
 
 
 def _split(src: Path, chunk_bytes: int | None = None) -> list[Path] | None:
@@ -667,6 +673,10 @@ def _split_via_cli(cli: str, src: Path, target_gib: float) -> list[Path] | None:
 
 # ── Orchestrator ──────────────────────────────────────────────────────────────
 
+def _prep_key(src: Path) -> str:
+    return hashlib.sha1(str(src.resolve()).encode("utf-8", "surrogatepass")).hexdigest()[:16]
+
+
 @contextlib.contextmanager
 def _prep_lock(src: Path):
     """Cross-process exclusive lock for preparing ONE source file. Yields True if
@@ -688,7 +698,7 @@ def _prep_lock(src: Path):
     retried next sweep, never queued behind a multi-minute encode.
     The lock file name is a hash of the resolved source path (paths can contain
     spaces / arbitrary chars; a hash is a safe fixed-width filename)."""
-    key = hashlib.sha1(str(src.resolve()).encode("utf-8", "surrogatepass")).hexdigest()[:16]
+    key = _prep_key(src)
     lock_path = paths.locks_dir() / f"prep-{key}.lock"
     handle = None
     try:
@@ -711,6 +721,71 @@ def _prep_lock(src: Path):
                 handle.close()
             # The lock file is deliberately left in place: unlinking would
             # split future lockers across two inodes.
+
+
+_SPLIT_BACKOFF_BASE_S = 15 * 60       # first retry delay after a failed split
+_SPLIT_BACKOFF_MAX_S = 24 * 3600      # cap; the delay doubles per failure
+
+
+def _split_backoff_path(src: Path) -> Path:
+    return paths.locks_dir() / f"prep-{_prep_key(src)}.backoff"
+
+
+def _split_backoff_state(src: Path) -> dict | None:
+    """Backoff state for src's CURRENT bytes, or None (no failure, or the file changed since)."""
+    try:
+        data = json.loads(_split_backoff_path(src).read_text(encoding="utf-8"))
+        st = src.stat()
+    except (OSError, ValueError):
+        return None
+    if not isinstance(data, dict) or data.get("sig") != [st.st_size, st.st_mtime_ns]:
+        return None
+    return data
+
+
+def split_backoff_wait(src: Path) -> float:
+    """Seconds until a failed split of src may be retried; 0 when free."""
+    state = _split_backoff_state(src)
+    if state is None:
+        return 0.0
+    try:
+        until = float(state.get("until", 0))
+    except (TypeError, ValueError):
+        return 0.0
+    return max(0.0, until - time.time())
+
+
+def _record_split_failure(src: Path) -> None:
+    state = _split_backoff_state(src)
+    raw_failures = state.get("failures", 0) if state is not None else 0
+    prior = raw_failures if isinstance(raw_failures, int) and not isinstance(raw_failures, bool) else 0
+    failures = max(0, prior) + 1
+    try:
+        st = src.stat()
+    except OSError:
+        return
+    delay = min(_SPLIT_BACKOFF_BASE_S * 2 ** (failures - 1), _SPLIT_BACKOFF_MAX_S)
+    payload = {
+        "sig": [st.st_size, st.st_mtime_ns],
+        "failures": failures,
+        "until": time.time() + delay,
+    }
+    backoff_path = _split_backoff_path(src)
+    try:
+        backoff_path.parent.mkdir(parents=True, exist_ok=True)
+        backoff_path.write_text(json.dumps(payload), encoding="utf-8")
+    except OSError as e:
+        log.warning("media_prep: could not write split backoff for %s: %s", src.name, e)
+        return
+    log.warning("media_prep: split of %s failed %d time(s); next try in %d min",
+                src.name, failures, delay // 60)
+
+
+def _clear_split_backoff(src: Path) -> None:
+    try:
+        _split_backoff_path(src).unlink(missing_ok=True)
+    except OSError:
+        pass
 
 
 def prepare(path: Path, *, split_seconds: float | None = None) -> PrepResult:
@@ -758,11 +833,18 @@ def prepare(path: Path, *, split_seconds: float | None = None) -> PrepResult:
         with _prep_lock(path) as acquired:
             if not acquired:
                 return PrepResult.busy_()
+            wait = split_backoff_wait(path)
+            if wait > 0:
+                return PrepResult.failed(
+                    f"split backoff: earlier split of {path.name} failed; "
+                    f"retry in {math.ceil(wait / 60)} min")
             parts = _split(path, chunk_target)
             if parts is None:
+                _record_split_failure(path)
                 return PrepResult.failed(
                     f"unprobeable and over the upload ceiling "
                     f"({raw_size} B > {ceiling} B), split failed: {path.name}")
+            _clear_split_backoff(path)
             return PrepResult(outputs=parts, transformed=True, individual=True)
 
     streamable = _is_streamable(probe)
@@ -792,6 +874,11 @@ def prepare(path: Path, *, split_seconds: float | None = None) -> PrepResult:
             log.info("media_prep: %s already being prepared by another worker "
                      "— skipping this cycle", path.name)
             return PrepResult.busy_()
+        wait = split_backoff_wait(path)
+        if wait > 0:
+            return PrepResult.failed(
+                f"split backoff: earlier split of {path.name} failed; "
+                f"retry in {math.ceil(wait / 60)} min")
 
         # 1. Convert first (only when needed). The to-split source becomes the
         #    converted file so we split final, streamable bytes; the converted
@@ -821,8 +908,10 @@ def prepare(path: Path, *, split_seconds: float | None = None) -> PrepResult:
                 _cleanup_split_debris(converted)
             parts = _split(to_split, chunk_target)
             if parts is None:
+                _record_split_failure(path)
                 _unlink(converted)                 # clean the intermediate
                 return PrepResult.failed(f"split failed: {path.name}")
+            _clear_split_backoff(path)
             if converted is not None:
                 # The intermediate goes first so a kill between steps leaves
                 # only hidden debris that the next run's cleanup clears.
@@ -873,7 +962,17 @@ def split_for_upload(path: Path) -> list[Path] | None:
             log.info("media_prep: %s busy (another worker) — split skipped",
                      path.name)
             return None
-        return _split(path)
+        wait = split_backoff_wait(path)
+        if wait > 0:
+            log.info("media_prep: %s split in backoff — retry in %d min",
+                     path.name, math.ceil(wait / 60))
+            return None
+        parts = _split(path)
+        if parts is None:
+            _record_split_failure(path)
+        else:
+            _clear_split_backoff(path)
+        return parts
 
 
 def _unlink(path: Path | None) -> None:
