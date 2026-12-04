@@ -135,7 +135,6 @@ F38 [medium · 1 · 2026-12-04] platforms.py `_record_notfound_outcome`: 5th adj
 - **Next:** Fresh session runs approved plan steps 2-6: F35 backoff, F36, F37, F38, close-out (owner, 2026-12-04).
 - **Step 2:** growing retry delay inside `media_prep.prepare`, recorded in the per-source prep lock file, reset when the source changes.
 - **Step 2 also:** `media_prep._cleanup_split_debris` globs the unescaped stem and skips hidden parts, so bracketed names keep debris.
-- **Also next:** the local `autosplitter` `AGENTS.md` holds new open findings; one needs an owner answer.
 - **Trap:** `orphaned.py` memoizes prep failure by mtime (never retries); `reconcile.py`, recorder `enqueue.py`/`startup_sweep.py` keep none. Check each caller's delayed-result handling first.
 - **Steps 3-5 tests:** extend `_selftest_roster_refresh` (missing X creds, malformed TOML), `_selftest_orchestrator` (mid-walk ban/remove), `_selftest_x_notfound` (5 and 7 dead, dead session).
 - **Step 6:** seams, selftests, `/code-review`, restart archiver (dispatcher if it loads changed code); restart recorder only when not recording.
