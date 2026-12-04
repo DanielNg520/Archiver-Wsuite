@@ -142,7 +142,7 @@ F38 [medium · 1 · 2026-12-04] platforms.py `_record_notfound_outcome`: 5th adj
 - **Seam:** In `single` mode with `ARCHIVER_MAX_CONCURRENT_PLATFORMS>0`, quiet sleep holds the platform semaphore (default 0 and `lanes` unaffected).
 - **Seam:** `maybe_refresh_instagram_cookies` runs each Instagram lane tick (hourly), rolling `should_refresh_cookies` more often in the 12-48h window (skipped in hybrid mode, live default).
 
-Last audit: 2026-11-30 wrap-up (audited through `89cd527`; 1 new finding).
+Last audit: 2026-12-04 wrap-up (audited through `2c91a66`; 3 new findings).
 
 - Telethon-internal auto-reconnect re-sends the pending ping, so only the manual `_force_reconnect` path needed the `_ping` reset (source read, Telethon 1.45).
 - Watch: `reconnected after stall` must NOT be followed by `Automatic reconnection failed` 60s later; bad pattern not seen.
