@@ -572,6 +572,69 @@ def main() -> int:
     finally:
         db_f.close()
 
+    # ── G. Mid-walk ban/remove/delete is honoured (F37) ────────────────────
+    tmp_g = Path(tempfile.mkdtemp())
+    config_g, arch_g, db_g, store_g = _tmp_archiver(tmp_g)
+    config_g.db_path = str(tmp_g / "suite.db")
+    config_g.scan_jitter_s = 0.0
+    config_g.priority_reinject_users = 1
+    config_g.priority_reinject_seconds = 1e9
+    for u in ("p", "u1", "u2", "u3", "u4"):
+        store_g.add_user("x", u)
+    q.recorder_lock.live_recording_user = lambda: (False, None)
+    arch_g._priority_users = lambda *a, **k: {"p"}
+    calls_g: list[str] = []
+
+    class FakeWalkXPlatform:
+        name = "x"
+        fetches = True
+
+        def __init__(self):
+            self.users = ("p", "u1", "u2", "u3", "u4")
+
+        @staticmethod
+        def maybe_refresh_stale_cookies() -> None:
+            return
+
+        @staticmethod
+        def health_check():
+            return ap.HealthStatus.ok()
+
+        @staticmethod
+        def attempt_recovery() -> bool:
+            return False
+
+        @staticmethod
+        def inter_user_delay() -> float:
+            return 0.0
+
+        def download(self, username: str, db: ItemStore) -> int:
+            calls_g.append(username)
+            if username == "p":
+                other = PolicyStore(tmp_g / "config.toml")
+                other.remove_user("x", "u3")
+                other.mark_deleting("x", "u4")
+                other.remove_user("x", "u4")
+                raise AccountGoneError("suspended")
+            return 0
+
+    try:
+        res_g: dict[str, dict] = {}
+        _run(arch_g._run_one_platform(
+            FakeWalkXPlatform(), None, datetime.now(timezone.utc),
+            res_g, None, asyncio.Semaphore(1),
+        ))
+        check(bool(calls_g) and calls_g[0] == "p" and calls_g.count("p") == 1,
+              "banned priority user is not rescanned at re-injection")
+        check(res_g.get("x/p", {}).get("status") == "banned",
+              "banned priority user keeps its banned result")
+        check(sorted(calls_g) == ["p", "u1", "u2"],
+              "users removed or deleting mid-walk are not downloaded")
+        check("x/u3" not in res_g and "x/u4" not in res_g,
+              "skipped mid-walk users get no result entry")
+    finally:
+        db_g.close()
+
     print(f"\nALL PASS ({_checks} checks)")
     return 0
 

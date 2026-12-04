@@ -4,8 +4,6 @@ Single agent doc for this repo. Read first. Traps: `CLAUDE.md`. Architecture: `R
 
 ## Findings
 
-F37 [medium · 1 · 2026-12-04] orchestrator.py `_run_one_platform`: `users`/`prio_set`/`deleting` snapshot at walk start; retired priority user rescanned each re-injection, overwriting `banned` result (verified, simulated)
-  F37 also: mid-walk `config remove`/`delete` users still download; folder recreated. Fix: `_scan` rechecks live `policy_store` users/deleting for built-in platforms.
 F38 [medium · 1 · 2026-12-04] platforms.py `_record_notfound_outcome`: 5th adjacent dead account raises `AuthError` despite live session, before strike/checkpoint; stays stalest, next run's front (verified, simulated)
   F38 effect: 7 adjacent trip circuit, skipping rest of roster, rc=1. Fix: on threshold, re-probe a profile that resolved this run; if alive, reset streak and strike.
 
@@ -50,6 +48,7 @@ F38 [medium · 1 · 2026-12-04] platforms.py `_record_notfound_outcome`: 5th adj
 - `PolicyStore` mutators lock `config.toml.lock`, re-read, then write; new mutators must use `_locked_mutation`. Hand edits take no lock.
 - `archiver loop` calls `Config.refreshed()` per lane run and sweeper pass; roster edits apply from that platform's next run (`_selftest_roster_refresh`).
 - A platform block that fails to build logs `config: <p> settings invalid`: at load that platform is off until restart; on refresh it keeps its previous block.
+- Each walk scan reloads `config.toml` and skips a user banned, deleting, or removed since walk start (`Archiver._left_roster`); no result is recorded.
 - A malformed `config.toml` on refresh logs a warning and keeps the last good roster; at startup it still fails `Config.load` (no last good copy).
 - An added archiver user restarts `com.duy.archiver` after one quiet sweep, 3-6 minutes (`archiver/roster_watch.py`) (owner, 2026-12-04).
 - That restart cuts downloads in progress on all lanes; manual loops only warn; `--ingest-interval 0` never restarts.
@@ -133,7 +132,7 @@ F38 [medium · 1 · 2026-12-04] platforms.py `_record_notfound_outcome`: 5th adj
 ## Carryover
 
 ### [Per-platform-loop-lanes-adr.md](Per-platform-loop-lanes-adr.md) - Accepted; Live
-- **Next:** approved plan steps 4-6: F37, F38, close-out (owner, 2026-12-04).
+- **Next:** approved plan steps 5-6: F38, close-out (owner, 2026-12-04).
 - **Steps 3-5 tests:** extend `_selftest_roster_refresh` (missing X creds, malformed TOML), `_selftest_orchestrator` (mid-walk ban/remove), `_selftest_x_notfound` (5 and 7 dead, dead session).
 - **Step 6:** seams, selftests, `/code-review`, restart archiver (dispatcher if it loads changed code); restart recorder only when not recording.
 - **Seam:** splitter edits are imported lazily from the sibling checkout; a process that already split keeps old code until restarted.

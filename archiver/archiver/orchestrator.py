@@ -578,6 +578,21 @@ class Archiver:
         re-adopt them — every user-list consumer filters through this."""
         return frozenset(self.config.policy_store.list_deleting(platform_name))
 
+    def _left_roster(self, platform_name: str, username: str,
+                     start_roster: frozenset[str]) -> bool:
+        """True when `username` left the roster after this walk began: banned,
+        marked deleting, or removed from `users` (another process included,
+        hence the reload). A user never on the stored roster stays scannable."""
+        store = self.config.policy_store
+        try:
+            store.reload()
+        except RuntimeError as e:   # malformed hand edit: keep last good copy
+            log.debug("[%s] config.toml reload failed (%s)", platform_name, e)
+        return (username in store.list_banned(platform_name)
+                or username in store.list_deleting(platform_name)
+                or (username in start_roster
+                    and username not in store.list_users(platform_name)))
+
     def _routes_dir_ready(self) -> bool:
         """Whether a *separate* ROUTES_DIR is actually present this cycle.
 
@@ -791,6 +806,8 @@ class Archiver:
 
                 users = platform.users
                 deleting = self._deleting_users(platform.name)
+                start_roster = frozenset(
+                    self.config.policy_store.list_users(platform.name))
                 if deleting:
                     users = tuple(u for u in users if u not in deleting)
                 if user_filter:
@@ -871,6 +888,11 @@ class Archiver:
                 skip_gap = [False]
 
                 async def _scan(username: str) -> None:
+                    if self._left_roster(platform.name, username, start_roster):
+                        log.info("[%s/%s] skipped — left the roster mid-walk "
+                                 "(banned, removed or deleting)",
+                                 platform.name, username)
+                        return
                     wait = quiet_wait_seconds(
                         getattr(platform, "quiet_hours", None),
                         salt=platform.name,
@@ -900,6 +922,12 @@ class Archiver:
                             await asyncio.sleep(gap)
                     walked[0] += 1
                     skip_gap[0] = False
+                    if self._left_roster(platform.name, username, start_roster):
+                        log.info("[%s/%s] skipped — left the roster mid-walk "
+                                 "(banned, removed or deleting)",
+                                 platform.name, username)
+                        skip_gap[0] = True
+                        return
                     if platform.name in self._tripped:
                         log.warning("[%s/%s] skipped — circuit tripped this run",
                                     platform.name, username)
