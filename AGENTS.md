@@ -4,9 +4,8 @@ Single agent doc for this repo. Read first. Traps: `CLAUDE.md`. Architecture: `R
 
 ## Findings
 
-F35 [medium · 2 · 2026-12-03→2026-12-04] core media_prep: split integrity failure (parts 6.3s longer than source, limit 2s) retries every sweep; file never uploads (verified)
-  F35 cause (synthetic repro): source audio gap spanning a cut stays in last pre-gap packet's duration; `~/Documents/Coding/autosplitter` `verify_integrity` sums container durations, double-counting it.
-  F35 fix: autosplitter compares video-stream durations; `reconcile.py`/`media_prep.prepare` need backoff or quarantine on repeated split failure. Original file's gap unverified (deleted).
+F35 [medium · 2 · 2026-12-03→2026-12-04] core media_prep: a failed split retries every sweep with no backoff (verified)
+  F35 fix: see Carryover step 2. Split integrity rules live in the local-only `~/Documents/Coding/autosplitter` `AGENTS.md`.
 F36 [medium · 1 · 2026-12-04] archiver/config.py `refreshed`: one raising block (X user/download enabled without X creds, malformed config.toml) fails every lane run and skips roster restart (verified)
   F36 effect: lanes bail at `max_fails`; restart fails in `Config.load`, crash-looping all platforms; `.env` never re-read. Fix: isolate per-platform block errors in `_build_platform_blocks`.
 F37 [medium · 1 · 2026-12-04] orchestrator.py `_run_one_platform`: `users`/`prio_set`/`deleting` snapshot at walk start; retired priority user rescanned each re-injection, overwriting `banned` result (verified, simulated)
@@ -133,7 +132,12 @@ F38 [medium · 1 · 2026-12-04] platforms.py `_record_notfound_outcome`: 5th adj
 ## Carryover
 
 ### [Per-platform-loop-lanes-adr.md](Per-platform-loop-lanes-adr.md) - Accepted; Live
-- **Next:** New session fixes every open finding, F35-F38 (owner, 2026-12-04); F35's verifier lives in the local-only `autosplitter` checkout.
+- **Next:** Fresh session runs approved plan steps 2-6: F35 backoff, F36, F37, F38, close-out (owner, 2026-12-04).
+- **Step 2:** growing retry delay inside `media_prep.prepare`, recorded in the per-source prep lock file, reset when the source changes.
+- **Trap:** `orphaned.py` memoizes prep failure by mtime (never retries); `reconcile.py`, recorder `enqueue.py`/`startup_sweep.py` keep none. Check each caller's delayed-result handling first.
+- **Steps 3-5 tests:** extend `_selftest_roster_refresh` (missing X creds, malformed TOML), `_selftest_orchestrator` (mid-walk ban/remove), `_selftest_x_notfound` (5 and 7 dead, dead session).
+- **Step 6:** seams, selftests, `/code-review`, restart archiver (dispatcher if it loads changed code); restart recorder only when not recording.
+- **Seam:** splitter edits are imported lazily from the sibling checkout; a process that already split keeps old code until restarted.
 - **Trap:** Until F36 is fixed, a malformed hand edit of `config.toml` fails every lane run; add users through `archiver config add`.
 - **Watch:** First live user add should log `Users added (...); restarting archiver service`, then start cleanly; verified only by selftest and temporary systemd unit.
 - **Watch:** X run started 2026-12-04 07:04 (after roster-reload fix) must pass retired accounts without `session appears dead` or circuit trip; check `archiver.out.log`.
@@ -142,7 +146,7 @@ F38 [medium · 1 · 2026-12-04] platforms.py `_record_notfound_outcome`: 5th adj
 - **Seam:** In `single` mode with `ARCHIVER_MAX_CONCURRENT_PLATFORMS>0`, quiet sleep holds the platform semaphore (default 0 and `lanes` unaffected).
 - **Seam:** `maybe_refresh_instagram_cookies` runs each Instagram lane tick (hourly), rolling `should_refresh_cookies` more often in the 12-48h window (skipped in hybrid mode, live default).
 
-Last audit: 2026-12-04 wrap-up (audited through `2c91a66`; 3 new findings).
+Last audit: 2026-12-04 wrap-up (audited through `d065a4e`; 0 new findings).
 
 - Telethon-internal auto-reconnect re-sends the pending ping, so only the manual `_force_reconnect` path needed the `_ping` reset (source read, Telethon 1.45).
 - Watch: `reconnected after stall` must NOT be followed by `Automatic reconnection failed` 60s later; bad pattern not seen.
