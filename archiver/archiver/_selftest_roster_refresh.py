@@ -607,12 +607,87 @@ def scenario_cmd_loop_roster_watch_wiring() -> None:
     )
 
 
+def scenario_platform_block_isolation() -> None:
+    suite_cfg = Path(os.environ["ARCHIVER_SUITE_CONFIG"])
+    suite_cfg.unlink(missing_ok=True)
+
+    env_keys = ("ENABLED_PLATFORMS", "X_AUTH_TOKEN", "X_CT0", "X_TWID")
+    saved_env = {k: os.environ.get(k) for k in env_keys}
+    os.environ["ENABLED_PLATFORMS"] = "x,tiktok"
+    try:
+        seed = PolicyStore()
+        seed.add_user("x", "a")
+        seed.add_user("tiktok", "t1")
+
+        os.environ.pop("X_AUTH_TOKEN", None)
+        load_ok = True
+        initial = None
+        try:
+            initial = Config.load()
+        except Exception:
+            load_ok = False
+        check(
+            load_ok and initial is not None,
+            "case10: Config.load does not raise when X_AUTH_TOKEN is missing",
+        )
+        check(
+            initial.x is None,
+            "case10: missing X_AUTH_TOKEN leaves x block None",
+        )
+        check(
+            initial.tiktok is not None and initial.tiktok.users == ("t1",),
+            "case10: healthy tiktok block loads when x fails",
+        )
+
+        os.environ["X_AUTH_TOKEN"] = saved_env["X_AUTH_TOKEN"] or "fake_auth_token"
+        cfg = Config.load()
+        check(cfg.x is not None, "case10: restored X_AUTH_TOKEN loads x block")
+
+        os.environ.pop("X_AUTH_TOKEN", None)
+        PolicyStore().add_user("x", "b")
+        PolicyStore().add_user("tiktok", "t2")
+        r = cfg.refreshed()
+        check(r.x is cfg.x, "case10: broken x block keeps previous settings")
+        check(
+            r.tiktok is not None and r.tiktok.users == ("t1", "t2"),
+            "case10: healthy tiktok block still refreshes",
+        )
+
+        os.environ["X_AUTH_TOKEN"] = saved_env["X_AUTH_TOKEN"] or "fake_auth_token"
+        suite_cfg.write_text("not valid toml = = [\n", encoding="utf-8")
+        refreshed_ok = True
+        r2 = None
+        try:
+            r2 = cfg.refreshed()
+        except Exception:
+            refreshed_ok = False
+        check(
+            refreshed_ok and r2 is not None,
+            "case10: refreshed does not raise on malformed config.toml",
+        )
+        check(
+            r2.x is not None
+            and r2.x.users == ("a", "b")
+            and r2.tiktok is not None
+            and r2.tiktok.users == ("t1", "t2"),
+            "case10: malformed config.toml keeps last good roster",
+        )
+    finally:
+        for k, v in saved_env.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+        suite_cfg.unlink(missing_ok=True)
+
+
 def main() -> int:
     scenario_concurrent_loop_and_cli()
     scenario_stale_mutators_preserve_added_user()
     scenario_multiprocess_add_users()
     scenario_reload_and_malformed()
     scenario_config_refreshed()
+    scenario_platform_block_isolation()
     scenario_cmd_loop_roster_refresh()
     scenario_roster_watch_semantics()
     scenario_restart_if_users_added()

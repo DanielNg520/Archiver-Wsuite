@@ -520,30 +520,46 @@ class Config:
         enabled: frozenset[str],
         *,
         load_platform_configs: bool = True,
+        previous: tuple[XConfig | None, TikTokConfig | None, InstagramConfig | None] = (None, None, None),
     ) -> tuple[XConfig | None, TikTokConfig | None, InstagramConfig | None, tuple[str, ...]]:
         # Build per-platform config blocks only for enabled platforms
         # with at least one configured user in config.toml. A platform whose
         # download is disabled (DownloadPolicy) is built WITHOUT requiring
         # auth — it'll be reconcile/upload-only, no credentials needed.
+        # A block that fails to build is isolated: previous block if any, else None.
         dlp = DownloadPolicy(store)
         x_cfg = tt_cfg = ig_cfg = None
         if load_platform_configs:
-            if "x" in enabled and store.list_users("x"):
-                x_cfg = XConfig.from_store(store, require_auth=dlp.enabled_for("x"))
-
-            if "tiktok" in enabled and store.list_users("tiktok"):
-                tt_cfg = TikTokConfig.from_store(store, require_auth=dlp.enabled_for("tiktok"))
-
-            if "instagram" in enabled and store.list_users("instagram"):
-                ig_cfg = InstagramConfig.from_store(store, require_auth=dlp.enabled_for("instagram"))
+            built: list[XConfig | TikTokConfig | InstagramConfig | None] = []
+            for name, cls_, prev in (
+                ("x", XConfig, previous[0]),
+                ("tiktok", TikTokConfig, previous[1]),
+                ("instagram", InstagramConfig, previous[2]),
+            ):
+                block = None
+                if name in enabled and store.list_users(name):
+                    try:
+                        block = cls_.from_store(store, require_auth=dlp.enabled_for(name))
+                    except (RuntimeError, ValueError) as e:
+                        log.error("config: %s settings invalid (%s) — %s", name, e,
+                                  "keeping its previous settings" if prev is not None
+                                  else "platform off until fixed and the archiver restarts")
+                        block = prev
+                built.append(block)
+            x_cfg, tt_cfg, ig_cfg = built
 
         local_platforms = _load_local_platforms(store)
         return x_cfg, tt_cfg, ig_cfg, local_platforms
 
     def refreshed(self) -> "Config":
-        self.policy_store.reload()
+        try:
+            self.policy_store.reload()
+        except RuntimeError as e:
+            log.warning("config: config.toml reload failed (%s) — keeping the last good copy", e)
         x_cfg, tt_cfg, ig_cfg, local_platforms = self._build_platform_blocks(
-            self.policy_store, self.enabled_platforms
+            self.policy_store,
+            self.enabled_platforms,
+            previous=(self.x, self.tiktok, self.instagram),
         )
         return replace(
             self,
