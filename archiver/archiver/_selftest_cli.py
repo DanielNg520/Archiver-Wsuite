@@ -445,6 +445,7 @@ def scenario_cmd_loop() -> None:
                                        instagram=None,
                                        policy_store=store,
                                        output_dir=str(tmp / "archive"))
+        config.refreshed = lambda c=config: c
         base = dict(min_sleep=1, max_sleep=1, max_fails=1, platform=None,
                     user=None, ingest_interval=0)
 
@@ -642,7 +643,9 @@ def scenario_cmd_loop_lanes() -> None:
             policy_store=store,
             output_dir=str(tmp / "archive"),
             loop_mode="lanes",
+            enabled_platforms=frozenset({"x", "tiktok", "instagram"}),
         )
+        config.refreshed = lambda c=config: c
         base = dict(min_sleep=1, max_sleep=2, max_fails=1, platform=None,
                     user=None, ingest_interval=60)
 
@@ -1264,6 +1267,7 @@ def scenario_ig_keepalive() -> None:
             return outcome
 
         cfg.instagram.stories_interval = 0
+        cfg.refreshed = lambda: cfg
         cookies.maybe_refresh_instagram_cookies = fake_refresh
         cli.cmd_run = fake_cmd_run
         time.sleep = lambda *a, **k: None

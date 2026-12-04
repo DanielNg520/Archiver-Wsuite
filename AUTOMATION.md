@@ -228,8 +228,10 @@ archiver auto-ingest set --enabled true
 dispatcher config set min_batch_size 10
 ```
 
-Archiver-side settings are read on the next cycle — no reload. The **dispatcher** reads
-its policies at startup, so `ops restart dispatcher` after changing those.
+Archiver-side settings are read on the next cycle — no reload. Adding an archiver user
+also restarts the archiver service by itself, about 3–6 minutes after the last addition,
+so the new user is scanned soon. The **dispatcher** reads its policies at startup, so
+`ops restart dispatcher` after changing those.
 
 ---
 

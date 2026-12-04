@@ -41,7 +41,7 @@ from __future__ import annotations
 
 import logging
 import os
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 
 from dotenv import load_dotenv
 
@@ -514,23 +514,17 @@ class Config:
     # users are auto-discovered from {output_dir}/{name}/* subfolders.
     local_platforms: tuple[str, ...] = ()
 
-    @classmethod
-    def load(cls, *, load_platform_configs: bool = True,
-             require_platforms: bool = True) -> "Config":
-        # 1. Build the store first — it sources user lists for the rest.
-        store = PolicyStore()
-
-        # 2. Resolve enabled platforms (env var; secrets-adjacent setting).
-        enabled = frozenset(
-            p.strip().lower()
-            for p in _opt("ENABLED_PLATFORMS", "x,tiktok,instagram").split(",")
-            if p.strip()
-        )
-
-        # 3. Build per-platform config blocks only for enabled platforms
-        #    with at least one configured user in config.toml. A platform whose
-        #    download is disabled (DownloadPolicy) is built WITHOUT requiring
-        #    auth — it'll be reconcile/upload-only, no credentials needed.
+    @staticmethod
+    def _build_platform_blocks(
+        store: PolicyStore,
+        enabled: frozenset[str],
+        *,
+        load_platform_configs: bool = True,
+    ) -> tuple[XConfig | None, TikTokConfig | None, InstagramConfig | None, tuple[str, ...]]:
+        # Build per-platform config blocks only for enabled platforms
+        # with at least one configured user in config.toml. A platform whose
+        # download is disabled (DownloadPolicy) is built WITHOUT requiring
+        # auth — it'll be reconcile/upload-only, no credentials needed.
         dlp = DownloadPolicy(store)
         x_cfg = tt_cfg = ig_cfg = None
         if load_platform_configs:
@@ -544,6 +538,38 @@ class Config:
                 ig_cfg = InstagramConfig.from_store(store, require_auth=dlp.enabled_for("instagram"))
 
         local_platforms = _load_local_platforms(store)
+        return x_cfg, tt_cfg, ig_cfg, local_platforms
+
+    def refreshed(self) -> "Config":
+        self.policy_store.reload()
+        x_cfg, tt_cfg, ig_cfg, local_platforms = self._build_platform_blocks(
+            self.policy_store, self.enabled_platforms
+        )
+        return replace(
+            self,
+            x=x_cfg,
+            tiktok=tt_cfg,
+            instagram=ig_cfg,
+            local_platforms=local_platforms,
+        )
+
+    @classmethod
+    def load(cls, *, load_platform_configs: bool = True,
+             require_platforms: bool = True) -> "Config":
+        # 1. Build the store first — it sources user lists for the rest.
+        store = PolicyStore()
+
+        # 2. Resolve enabled platforms (env var; secrets-adjacent setting).
+        enabled = frozenset(
+            p.strip().lower()
+            for p in _opt("ENABLED_PLATFORMS", "x,tiktok,instagram").split(",")
+            if p.strip()
+        )
+
+        # 3. Build per-platform config blocks from the store and enabled set.
+        x_cfg, tt_cfg, ig_cfg, local_platforms = cls._build_platform_blocks(
+            store, enabled, load_platform_configs=load_platform_configs
+        )
 
         if require_platforms and not (x_cfg or tt_cfg or ig_cfg or local_platforms):
             raise RuntimeError(

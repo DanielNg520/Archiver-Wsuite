@@ -99,6 +99,12 @@ Chrome, set `*_BROWSER=chrome` in the same change.
 `ARCHIVER_LOOP_MODE=single` to roll back to single-loop sweeps;
 `ARCHIVER_MAX_CONCURRENT_PLATFORMS` caps concurrency only in `single` mode.
 
+**Adding users.** The archiver service restarts itself about 3–6 minutes after the
+last user you add. Downloads in progress resume on the next pass.
+
+**X replies.** The `/with_replies` deep backfill runs on a user's first run, then every
+random 30–45 days (`X_DEEP_WALK_DAYS`, default `30`, `0` = every pass).
+
 ## Scan order & priority users
 
 Each cycle the loop walks a platform's users **staleness-first**: whoever was

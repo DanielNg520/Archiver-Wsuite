@@ -69,6 +69,7 @@ State machine: `pending →claim→ sending →ok→ sent` / `→fail→ pending
 | `cookies.py` | Firefox cookies.sqlite→Netscape txt (copy-first); cookie-refresh self-heal |
 | `lock_reader.py` | read tiktok soft-lock; **liveness-gated** (self-heals stale lock) |
 | `loop_state.py` | loop phase heartbeat (via core.heartbeat + core.paths): single-mode `scans` (`write_running`/`scan_done`/`write_sleeping`); lanes-mode `lanes` map via `_lanes` (`lane_running`, `lane_quiet`, `lane_sleeping`, `lane_stopped`, `lane_exit`) |
+| `roster_watch.py` | restarts the archiver service once users added to config.toml settle for one ingest-sweeper tick; a non-service loop only warns |
 | `config.py` | env (core.env) + config.toml |
 | CLI: `start/run/loop`, `stories`, `ingest`, `sort`, `backfill`, `bootstrap`, `reset{failed,uploads,user,all}`, `local`, `cookies`, `config`, auto-{ingest,sort,retry}, `download`, `banned` |
 

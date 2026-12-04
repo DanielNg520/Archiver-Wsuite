@@ -33,6 +33,7 @@ Status: Accepted (owner, 2026-11-28); L1-L5 live since archiver restart 2026-11-
 - **Hourly housekeeping:** The ingest-sweeper thread (not `ingest_sweep` itself) gains an hourly step under `ingest_lock`: `_maybe_sort_unsorted`, `_maybe_backfill_hashes`, `_process_pending_deletions`.
 - **Sweeper requirement:** Lane mode requires the ingest sweeper; with `--ingest-interval 0`, the loop logs a warning and runs `single` mode.
 - **Failure budget:** `--max-fails` counts per lane; a lane at limit stops and logs `ERROR`; process exits 1 only when every lane stops (`Restart=always` restarts).
+- **Roster reload:** Lane set is fixed at startup; per-run reload and added-user auto-restart: [AGENTS.md](AGENTS.md) Durable behavior notes.
 - **Stop handling:** Lanes poll shared `stop_requested` in 1 s sleep chunks like the main loop; `cmd_loop` joins lane threads on exit.
 - **Heartbeat (`archiver/archiver/loop_state.py`):** `lane_running`/`lane_quiet`/`lane_sleeping`/`lane_stopped`/`lane_exit` write `lanes` `{platform: {phase, run_n, user, since, wake_at?, quiet_until?}}` (`running|sleeping|stopped`); top-level `phase` is `running` if any runs, else `sleeping` (earliest `wake_at`).
 - **Active state & health:** `_archiver_lane_rows` (`ops/ops/health.py`) renders header plus one row per lane (`<p>/@<user>`, `scanning`, `quiet`, `resting`, red `stopped`) with `run #N`; single-mode display unchanged.
@@ -47,7 +48,7 @@ Status: Accepted (owner, 2026-11-28); L1-L5 live since archiver restart 2026-11-
 - **Q1 enforcement:** `_scan` (`orchestrator.py:839`) checks before each user; inside the window it sleeps until window end plus a random 0-30 min, in both loop modes.
 - **Q1 edges:** Window start also gets a random 0-30 min offset each day, so pauses never begin on a fixed clock.
 - **Q1 heartbeat:** `_scan` calls `on_quiet(platform, until)` (threaded like `on_platform_done` via `cmd_run` `quiet_cb`); lanes invoke `lane_quiet` setting `quiet_until`, while single mode passes no `quiet_cb`.
-- **Q1 cost:** About 7h less scan time per day; single-mode baseline 53-56h without quiet, so lanes X pass expected about 60-70h; `with_replies` dominates (F32).
+- **Q1 cost:** About 7h less scan time per day.
 
 ## Bot-detection protocol
 

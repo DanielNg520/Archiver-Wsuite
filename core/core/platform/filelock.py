@@ -11,16 +11,21 @@ heuristic in the hot path. The fcntl backend preserves exactly that guarantee:
 
   fcntl  → ``fcntl.flock`` (whole-file BSD lock; freed on close/exit)
 
-API — all operate on an open file object (``handle``) and are non-blocking:
+API — all operate on an open file object (``handle``):
 
-  try_acquire_exclusive(handle) -> bool   # True = we now hold it exclusively
-  try_acquire_shared(handle)    -> bool   # True = we hold a shared/read lock
+  acquire_exclusive(handle)     -> None   # blocks until exclusive lock held
+  try_acquire_exclusive(handle) -> bool   # True = we now hold it exclusively (non-blocking)
+  try_acquire_shared(handle)    -> bool   # True = we hold a shared/read lock (non-blocking)
   release(handle)               -> None
 """
 
 from __future__ import annotations
 
 import fcntl
+
+
+def acquire_exclusive(handle) -> None:
+    fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
 
 
 def try_acquire_exclusive(handle) -> bool:

@@ -4,7 +4,15 @@ Single agent doc for this repo. Read first. Traps: `CLAUDE.md`. Architecture: `R
 
 ## Findings
 
-F32 [medium · 1 · 2026-11-30] archiver/platforms.py X `download`: `with_replies` pages deep history; `skip=abort:N` counts only archived files, never text replies or filtered parents (verified)
+F35 [medium · 2 · 2026-12-03→2026-12-04] core media_prep: split integrity failure (parts 6.3s longer than source, limit 2s) retries every sweep; file never uploads (verified)
+  F35 cause (synthetic repro): source audio gap spanning a cut stays in last pre-gap packet's duration; `~/Documents/Coding/autosplitter` `verify_integrity` sums container durations, double-counting it.
+  F35 fix: autosplitter compares video-stream durations; `reconcile.py`/`media_prep.prepare` need backoff or quarantine on repeated split failure. Original file's gap unverified (deleted).
+F36 [medium · 1 · 2026-12-04] archiver/config.py `refreshed`: one raising block (X user/download enabled without X creds, malformed config.toml) fails every lane run and skips roster restart (verified)
+  F36 effect: lanes bail at `max_fails`; restart fails in `Config.load`, crash-looping all platforms; `.env` never re-read. Fix: isolate per-platform block errors in `_build_platform_blocks`.
+F37 [medium · 1 · 2026-12-04] orchestrator.py `_run_one_platform`: `users`/`prio_set`/`deleting` snapshot at walk start; retired priority user rescanned each re-injection, overwriting `banned` result (verified, simulated)
+  F37 also: mid-walk `config remove`/`delete` users still download; folder recreated. Fix: `_scan` rechecks live `policy_store` users/deleting for built-in platforms.
+F38 [medium · 1 · 2026-12-04] platforms.py `_record_notfound_outcome`: 5th adjacent dead account raises `AuthError` despite live session, before strike/checkpoint; stays stalest, next run's front (verified, simulated)
+  F38 effect: 7 adjacent trip circuit, skipping rest of roster, rc=1. Fix: on threshold, re-probe a profile that resolved this run; if alive, reset streak and strike.
 
 ## Commands
 
@@ -44,6 +52,12 @@ F32 [medium · 1 · 2026-11-30] archiver/platforms.py X `download`: `with_replie
 ## Durable behavior notes
 
 - Priority order for design trade-offs: integrity > self-healing > seam robustness > efficiency.
+- `PolicyStore` mutators lock `config.toml.lock`, re-read, then write; new mutators must use `_locked_mutation`. Hand edits take no lock.
+- `archiver loop` calls `Config.refreshed()` per lane run and sweeper pass; roster edits apply from that platform's next run (`_selftest_roster_refresh`).
+- An added archiver user restarts `com.duy.archiver` after one quiet sweep, 3-6 minutes (`archiver/roster_watch.py`) (owner, 2026-12-04).
+- That restart cuts downloads in progress on all lanes; manual loops only warn; `--ingest-interval 0` never restarts.
+- Trap: X and Instagram gallery-dl downloads run in-process; "no child processes" does not mean the archiver is idle.
+- Seam: recorder and dispatcher reads of `config.toml` stay stale until their own reload.
 - Recorder `wait()` exit codes: -1 clean stop, -2 dead stream (zero bytes), -3 stall guard (`stall_timeout_s`, default 300); all three end the reconnect loop.
 - Recorder discards segments under `RECORDER_MIN_SEGMENT_BYTES` (default 1MB) before remux; logs `discarded_stub`.
 - Media writers publish atomically (convert stages hidden `.<name>` via `.tgtmp`, rename reveals; split parts hidden until published; send-time temp dotfile); sweep dotfile/extension filters plus Seams 6/7 keep debris out.
@@ -109,7 +123,7 @@ F32 [medium · 1 · 2026-11-30] archiver/platforms.py X `download`: `with_replie
 ## Index
 
 - `core/core/` shared library: store/schema (`suite.db`), ingest, dedup, quarantine, media_prep, `platform/` OS seam.
-- `archiver/` media-archiver: scheduled platform scans (X, TikTok, Instagram) via gallery-dl/yt-dlp, reconcile, orphaned routes.
+- `archiver/` media-archiver: scheduled platform scans (X, TikTok, Instagram) via gallery-dl/yt-dlp, reconcile, orphaned routes, `roster_watch.py` auto-restart.
 - `dispatcher/` sole Telethon media sender (`ops bot` sends only control messages via Bot API): claim/drain/send, fast upload, delete-after-upload.
 - `recorder/` TikTok live recorder: `state.py` loop, `capture.py` yt-dlp, `platforms/` URL resolve + browser fallback, `startup_sweep.py`.
 - `ops/` CLI: install/load/unload/restart/health/watch/update/logrotate/bot; `bot/` ARC Telegram bot (`catalog` command table, `actions` confirm/run, `loop`, `telegram`, `state`); `RUNBOOK.md`.
@@ -119,8 +133,10 @@ F32 [medium · 1 · 2026-11-30] archiver/platforms.py X `download`: `with_replie
 ## Carryover
 
 ### [Per-platform-loop-lanes-adr.md](Per-platform-loop-lanes-adr.md) - Accepted; Live
-- **Watch:** F32 deployed 2026-12-01 13:01 restart; re-baseline X pass from `[x] run #1 ✓ ok` (pre-F32 baseline 51.2h).
-- **Watch:** F32 live: from the second X pass after deploy, logs show `replies deep walk not due`; delete the F32 Findings line once confirmed.
+- **Next:** New session fixes every open finding, F35-F38 (owner, 2026-12-04); F35's verifier lives in the local-only `autosplitter` checkout.
+- **Trap:** Until F36 is fixed, a malformed hand edit of `config.toml` fails every lane run; add users through `archiver config add`.
+- **Watch:** First live user add should log `Users added (...); restarting archiver service`, then start cleanly; verified only by selftest and temporary systemd unit.
+- **Watch:** X run started 2026-12-04 07:04 (after roster-reload fix) must pass retired accounts without `session appears dead` or circuit trip; check `archiver.out.log`.
 - **Seam:** Single mode passes no `quiet_cb`, so `ops health` renders a quiet pause as `scanning <p>/@<user>` with no quiet hint.
 - **Seam:** IG stories lane (`run_stories`) has no quiet check; harmless while sweeper is off, revisit if re-enabled.
 - **Seam:** In `single` mode with `ARCHIVER_MAX_CONCURRENT_PLATFORMS>0`, quiet sleep holds the platform semaphore (default 0 and `lanes` unaffected).
@@ -138,7 +154,6 @@ Last audit: 2026-11-30 wrap-up (audited through `89cd527`; 1 new finding).
 - P1 (ab9f425): `ops bot` = `com.duy.bot`, `KillMode=process`; state in `$CONFIG/archiver-suite/bot/` (offset, reports, sent ledger).
 - Notices: one send per loop pass; failed chats retried next passes, max `BROADCAST_TRIES`=5; `_send_with_retry` is record-waiter only (F19).
 - Ops Center purged (tar `~/.archive/opscenter-2026-10-14.tar.gz`); vlog-bridge disabled. Errors only in `~/.local/log/bot.err.log`; silence = polling fine.
-- Watch: first 24h sweep ~2026-10-15 19:15; tracked messages must vanish from chat and `sent.json`.
 - Trap: OpenRouter fallback (DeepSeek peak) mangled fences/docstrings and invented APIs; agy wrote all bot modules clean. Prefer agy for new files.
 - P2 commands: aliases `/health /qstatus /stats /rstatus /queue /restart /update`; `/a /r /d /o <args>` pass through to archiver, recorder, dispatcher, ops.
 - P2 classification lives in `catalog.py` tables: refused daemon/interactive verbs, `_SAFE_PREFIXES` and `_SHOW_ONLY_VERBS` run directly, everything else gets Yes/No.
@@ -146,7 +161,6 @@ Last audit: 2026-11-30 wrap-up (audited through `89cd527`; 1 new finding).
 - Non-detached runs post `running: <cmd>`, then a thread edits it to ✓/✗ with exit code and output tail; timeouts 120s, 600s, 3600s per verb.
 - Self-affecting ops verbs (install, uninstall, update, load/unload all or bot, restart bot) reply first, then detach; output in `~/.local/log/bot-detached.log`.
 - `ops update --no-watch` exists for the bot; `/update` always appends it.
-- P2 live chat test passed: `/health`, `/a reset all` then No, `/restart bot` then Yes (owner, 2026-10-15).
 
 ### Standing traps
 - Test-writing: DeepSeek failed fake-heavy selftests three rounds; agy wrote all four first try (2026-10-15). Prefer agy for new tests.
@@ -158,5 +172,4 @@ Last audit: 2026-11-30 wrap-up (audited through `89cd527`; 1 new finding).
 - `ops restart` takes exactly one worker per call.
 - `.venv-test` installs all packages editable, so subprocess cwd in seams can't fail a test; `locks.py` `parents[2]` unprovable by mutant.
 - Exempt from the end grep: `ban_check.py`/`capture.py` browser UA strings, gallery-dl fingerprint `firefox:windows` (`config.py`, USER-GUIDE).
-- Fallback trial 2026-10-09→10-11 PASSED; StoragEDGE back 2026-10-11 15:28 (`/dev/sda2`), primary path verified live 20:25.
 - `recover_suite_db` verified by read-only `--force` dry run on live DB; `migrate_split_roots --src` is required.

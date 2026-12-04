@@ -246,6 +246,9 @@ deliberately left without it (no second pass; its 0-new passes already finish in
 TikTok *download* step (it reads the recorder's lockfile); uploads of existing
 TikTok backlog still proceed.
 
+Adding a user restarts the `archiver` service by itself, about 3–6 minutes after
+the last addition, so the new user is scanned soon.
+
 Detailed docs: [archiver/README.md](archiver/README.md).
 
 ### recorder — captures TikTok live streams

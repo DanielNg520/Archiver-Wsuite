@@ -1179,7 +1179,8 @@ def _cmd_boolpolicy(
         store.set(policy.KEY, value, platform=platform, username=username)
         scope = _scope_label(platform, username)
         log.info("%s set: %s → %s (key=%s)", cmd_label, scope, value, policy.KEY)
-        log.info("Note: a running `archiver loop` won't see this change until it restarts.")
+        log.info("Note: a running `archiver loop` applies this from each "
+                 "platform's next run.")
         return 0
 
     if action == "unset":
@@ -1446,7 +1447,8 @@ def cmd_config(args, config: Config, db: ItemStore) -> int:
             if was_banned:
                 log.info("(also removed @%s from the [%s] banned list)",
                          username, args.platform)
-            log.info("Note: a running `archiver loop` won't see this change until it restarts.")
+            log.info("The archiver service restarts itself within a few "
+                     "minutes to scan this user.")
         else:
             log.error("@%s already in [%s] list.", username, args.platform)
             return 1
@@ -1501,8 +1503,9 @@ def cmd_banned(args, config: Config, db: ItemStore) -> int:
                      "`archiver config add --platform %s --user %s` "
                      "(or re-run unban with --re-add).",
                      args.platform, username)
-        log.info("Note: a running `archiver loop` won't see this change until "
-                 "it restarts.")
+        log.info("Note: a running `archiver loop` applies this from each "
+                 "platform's next run; the archiver service also restarts "
+                 "itself after a re-add.")
         return 0
 
     # Default / "list": show the banned roster.
@@ -1919,7 +1922,7 @@ def cmd_loop(args, config: Config, db: ItemStore) -> int:
     import time
     from datetime import datetime, timezone, timedelta
 
-    from . import loop_state
+    from . import loop_state, roster_watch
 
     if args.min_sleep < 1 or args.max_sleep < args.min_sleep:
         log.error("Invalid sleep bounds: min=%.0f max=%.0f", args.min_sleep, args.max_sleep)
@@ -1998,6 +2001,7 @@ def cmd_loop(args, config: Config, db: ItemStore) -> int:
             mode = "single"
 
     if ingest_interval and ingest_interval > 0:
+        watch = roster_watch.RosterWatch(config)
 
         def _ingest_sweeper():
             try:
@@ -2021,6 +2025,15 @@ def cmd_loop(args, config: Config, db: ItemStore) -> int:
                     if sweeper_stop.wait(5.0 if first else ingest_interval):
                         break
                     first = False
+                    try:
+                        sweep_arch.config = config.refreshed()
+                        roster_watch.restart_if_users_added(
+                            watch, sweep_arch.config, ingest_lock, loop_logger)
+                    except Exception as e:
+                        loop_logger.warning(
+                            "ingest-sweeper: config refresh or roster restart "
+                            "failed (%s) — continuing with previous config",
+                            e, exc_info=True)
                     try:
                         n = asyncio.run(sweep_arch.ingest_sweep())
                         if n:
@@ -2095,6 +2108,13 @@ def cmd_loop(args, config: Config, db: ItemStore) -> int:
                         break
                     first = False
                     st_run += 1
+                    try:
+                        st_arch.config = config.refreshed()
+                    except Exception as e:
+                        loop_logger.warning(
+                            "stories-sweeper: config refresh failed (%s) — "
+                            "continuing with previous config",
+                            e, exc_info=True)
                     try:
                         loop_state.write_stories(st_run)
                         res = asyncio.run(st_arch.run_stories(on_user=(
@@ -2171,9 +2191,10 @@ def cmd_loop(args, config: Config, db: ItemStore) -> int:
                 _hb_start(run_n)
 
                 try:
+                    run_config = config.refreshed()
                     if not lane_args.platform or lane_args.platform == "instagram":
                         from . import cookies
-                        cookies.maybe_refresh_instagram_cookies(config, lane_db)
+                        cookies.maybe_refresh_instagram_cookies(run_config, lane_db)
                     # Route progress to the lane registry or flat state.
                     if lane is None:
                         phase_cb = (
@@ -2191,7 +2212,7 @@ def cmd_loop(args, config: Config, db: ItemStore) -> int:
                         quiet_cb = (lambda p, until:
                                     loop_state.lane_quiet(lane, until))
                     rc = cmd_run(
-                        lane_args, config, lane_db, ingest_lock=ingest_lock,
+                        lane_args, run_config, lane_db, ingest_lock=ingest_lock,
                         phase_cb=phase_cb,
                         done_cb=done_cb,
                         quiet_cb=quiet_cb,

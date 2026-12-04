@@ -17,12 +17,13 @@ import os
 import tempfile
 import threading
 import tomllib
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Iterator
 
 import tomli_w
 
-from core.platform import paths as _osp
+from core.platform import filelock as _filelock, paths as _osp
 
 log = logging.getLogger(__name__)
 
@@ -61,6 +62,7 @@ class PolicyStore:
       .ban_user(platform, username, *, reason, detected_at)
       .unban_user(platform, username)
       .iter_user_overrides()
+      .reload()
     """
 
     def __init__(self, path: Path | None = None):
@@ -106,6 +108,24 @@ class PolicyStore:
             except OSError:
                 pass
             raise
+
+    def reload(self) -> None:
+        """Re-read config.toml from disk into memory."""
+        with self._lock:
+            self._data = self._load()
+
+    @contextmanager
+    def _locked_mutation(self) -> Iterator[None]:
+        lock_path = self._path.with_name(self._path.name + ".lock")
+        with self._lock:
+            lock_path.parent.mkdir(parents=True, exist_ok=True)
+            with lock_path.open("a+b") as handle:
+                _filelock.acquire_exclusive(handle)
+                try:
+                    self._data = self._load()
+                    yield
+                finally:
+                    _filelock.release(handle)
 
     # ── Hierarchical lookup ───────────────────────────────────────────────
 
@@ -173,7 +193,7 @@ class PolicyStore:
         platform: str | None = None,
         username: str | None = None,
     ) -> None:
-        with self._lock:
+        with self._locked_mutation():
             target = self._resolve_section(platform, username, create=True)
             target[key] = value
             self._persist()
@@ -186,7 +206,7 @@ class PolicyStore:
         username: str | None = None,
     ) -> bool:
         """Return True iff a key was actually removed."""
-        with self._lock:
+        with self._locked_mutation():
             target = self._resolve_section(platform, username, create=False)
             if target is None or key not in target:
                 return False
@@ -239,7 +259,7 @@ class PolicyStore:
             )
 
     def add_user(self, platform: str, username: str) -> bool:
-        with self._lock:
+        with self._locked_mutation():
             section = self._resolve_section(platform, None, create=True)
             users = list(section.get("users", []))
             if username in users:
@@ -250,7 +270,7 @@ class PolicyStore:
             return True
 
     def remove_user(self, platform: str, username: str) -> bool:
-        with self._lock:
+        with self._locked_mutation():
             section = self._resolve_section(platform, None, create=False)
             if section is None:
                 return False
@@ -307,7 +327,7 @@ class PolicyStore:
         and timestamp. Returns True iff it was NOT already banned (i.e. this is
         a newly-detected ban) — lets callers distinguish first detection from a
         repeat. Idempotent: re-banning refreshes reason/detected_at."""
-        with self._lock:
+        with self._locked_mutation():
             section = self._resolve_section(platform, None, create=True)
 
             users = list(section.get("users", []))
@@ -335,7 +355,7 @@ class PolicyStore:
         """Remove an account from the banned roster. Does NOT re-add it to the
         active `users` list — restoring an account is a deliberate two-step
         (unban, then add). Returns True iff a banned entry was removed."""
-        with self._lock:
+        with self._locked_mutation():
             section = self._resolve_section(platform, None, create=False)
             if section is None:
                 return False
@@ -384,7 +404,7 @@ class PolicyStore:
         same two-step shape as ban_user, kept separate so `cancel` can restore
         cleanly). Returns True iff this is a new request; a repeat is a no-op
         (the original requested_at is authoritative)."""
-        with self._lock:
+        with self._locked_mutation():
             section = self._resolve_section(platform, None, create=True)
             deleting = section.setdefault("deleting", {})
             if username in deleting:
@@ -400,7 +420,7 @@ class PolicyStore:
                            key: str, value: Any) -> bool:
         """Stamp one field (e.g. trashed_at) onto an existing deletion entry.
         Returns False if the user has no entry."""
-        with self._lock:
+        with self._locked_mutation():
             section = self._resolve_section(platform, None, create=False)
             deleting = (section or {}).get("deleting", {})
             if not isinstance(deleting, dict) or username not in deleting:
@@ -426,7 +446,7 @@ class PolicyStore:
     def unmark_deleting(self, platform: str, username: str) -> bool:
         """Evict a deletion entry (GC done, or `deleting cancel`). Returns
         True iff an entry was removed."""
-        with self._lock:
+        with self._locked_mutation():
             section = self._resolve_section(platform, None, create=False)
             if section is None:
                 return False
