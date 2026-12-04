@@ -8,6 +8,7 @@ Single agent doc for this repo. Read first. Traps: `CLAUDE.md`. Architecture: `R
 ## Commands
 
 - Tests: `python tools/setup_test_venv.py` once, then `PYTHONPATH="core:archiver:recorder:dispatcher:ops" PYTHONUTF8=1 .venv-test/bin/python3 tests/test_seams.py` (306 checks).
+- Trap: selftests without their own isolation (e.g. `core._selftest_media_prep`) write the live `locks_dir`; run them with `ARCHIVER_CONFIG_HOME=<tmp>`.
 - Ops selftests: `PYTHONPATH=core:ops PYTHONUTF8=1 .venv-test/bin/python3 -m ops._selftest_bot` (also `_selftest_bot_p2`, `_selftest_health`); not in `test_seams.py`.
 - Selftests: `PYTHONPATH=core:recorder PYTHONUTF8=1 .venv-test/bin/python3 -m recorder._selftest_<name>`; same pattern per package.
 - Deploy: all tools are editable `uv tool` installs; `ops restart <worker>` makes source edits live. `ops health` before and after.
@@ -45,11 +46,15 @@ Single agent doc for this repo. Read first. Traps: `CLAUDE.md`. Architecture: `R
 - Priority order for design trade-offs: integrity > self-healing > seam robustness > efficiency.
 - `PolicyStore` mutators lock `config.toml.lock`, re-read, then write; new mutators must use `_locked_mutation`. Hand edits take no lock.
 - `archiver loop` calls `Config.refreshed()` per lane run and sweeper pass; roster edits apply from that platform's next run (`_selftest_roster_refresh`).
-- A platform block that fails to build logs `config: <p> settings invalid`: at load that platform is off until restart; on refresh it keeps its previous block.
-- X session guard: at 5 adjacent not-found, `XPlatform._session_probe` looks up `/info` of this run's last resolved profile; alive needs a user `id`, then the streak resets.
+- A platform block that fails to build logs `config: <p> settings invalid` once per distinct error: at load that platform is off until restart.
+- On refresh a failed block keeps its previous settings with the live roster, unless `download_enabled` changed since; then the platform is off.
+- X session guard: at 5 adjacent not-found, `XPlatform._session_probe` looks up `/info` of the last resolved profile; alive needs a user `id`, then the streak resets.
+- A run's first not-found also probes once, so early strikes are not deferred; the target persists across runs in meta `x_last_resolved`.
+- `x_last_resolved` is written only when a pass registered new files (proof the profile resolved; a 429 pass is not).
 - Trap: gallery-dl `/info` on a suspended account returns no error and a bare `{category, subcategory}` dict; never treat any data as alive.
-- Each walk scan reloads `config.toml` and skips a user banned, deleting, or removed since walk start (`Archiver._left_roster`); no result is recorded.
-- A malformed `config.toml` on refresh logs a warning and keeps the last good roster; at startup it still fails `Config.load` (no last good copy).
+- Each walk and stories scan reloads `config.toml` and skips a user banned, deleting, or (built-in platforms) absent from `users` (`Archiver._left_roster`); no result is recorded.
+- The main walk rechecks `_left_roster` after any quiet or pacing sleep; tests on built-in platform names must seed users into the `PolicyStore`.
+- A malformed or non-UTF-8 `config.toml` on refresh logs a warning and keeps the last good roster; at startup it still fails `Config.load` (no last good copy).
 - An added archiver user restarts `com.duy.archiver` after one quiet sweep, 3-6 minutes (`archiver/roster_watch.py`) (owner, 2026-12-04).
 - That restart cuts downloads in progress on all lanes; manual loops only warn; `--ingest-interval 0` never restarts.
 - Trap: X and Instagram gallery-dl downloads run in-process; "no child processes" does not mean the archiver is idle.
@@ -72,7 +77,9 @@ Single agent doc for this repo. Read first. Traps: `CLAUDE.md`. Architecture: `R
 - Seam: concurrent conversions of different sources sharing a stem have a check-then-rename race (per-source prep lock); accepted, rare.
 - Failed splits back off per source (15 min, doubling, 24h cap) in `locks_dir/prep-<key>.backoff`; a size or mtime change resets it.
 - In backoff, `prepare` returns `failed("split backoff: …")`, `split_for_upload` returns None, `recover_oversize_failed` skips the row without using its split slot.
-- Split integrity rules live in the local-only `~/Documents/Coding/autosplitter` `AGENTS.md`.
+- Split failures and backoff refusals set `PrepResult.retry_later`; orphaned ingest never memoizes those, so the backoff alone decides the retry.
+- A missing AutoSplitter records no backoff; `.backoff` files 7 days past `until` are pruned on the next split failure.
+- Failed-split cleanup removes only parts with the source's extension.
 
 ## Known tech debt
 
@@ -133,7 +140,7 @@ Single agent doc for this repo. Read first. Traps: `CLAUDE.md`. Architecture: `R
 
 ### [Per-platform-loop-lanes-adr.md](Per-platform-loop-lanes-adr.md) - Accepted; Live
 - **Next:** approved plan step 6: close-out (owner, 2026-12-04).
-- **Step 6:** seams, selftests, `/code-review`, restart archiver (dispatcher if it loads changed code); restart recorder only when not recording.
+- **Step 6:** restart archiver and dispatcher to load the committed review fixes; recorder reloads itself when the manual record exits.
 - **Seam:** splitter edits are imported lazily from the sibling checkout; a process that already split keeps old code until restarted.
 - **Watch:** First live user add should log `Users added (...); restarting archiver service`, then start cleanly; verified only by selftest and temporary systemd unit.
 - **Watch:** X run started 2026-12-04 07:04 (after roster-reload fix) must pass retired accounts without `session appears dead` or circuit trip; check `archiver.out.log`.

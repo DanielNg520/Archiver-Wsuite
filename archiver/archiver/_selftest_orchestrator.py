@@ -308,7 +308,9 @@ def main() -> int:
 
     # ── D. Stories lane auth backoff ────────────────────────────────────────
     tmp_d = Path(tempfile.mkdtemp())
-    _, arch_d, _, _ = _tmp_archiver(tmp_d)
+    _, arch_d, _, store_d = _tmp_archiver(tmp_d)
+    for u in ("u1", "u2", "u3"):
+        store_d.add_user("instagram", u)
     arch_d.config.instagram = types.SimpleNamespace(stories_interval=1)
     arch_d.download_policy = types.SimpleNamespace(
         enabled_for=lambda _platform: True)
@@ -373,6 +375,14 @@ def main() -> int:
               "stories gone account marked gone")
         check(res_d2["instagram/u3 (stories)"]["status"] == "ok",
               "stories lane continues after gone account")
+
+        ap.InstagramPlatform = FakeStoriesPlatform
+        scripts[:] = [("u1", "ok", 1), ("u2", "ok", 1), ("u3", "ok", 1)]
+        calls_d.clear()
+        store_d.remove_user("instagram", "u2")
+        res_d3 = _run(arch_d.run_stories())
+        check(calls_d == ["u1", "u3"] and "instagram/u2 (stories)" not in res_d3,
+              "stories lane skips a user removed from the roster")
     finally:
         ap.InstagramPlatform = real_ig_cls
 
@@ -381,7 +391,7 @@ def main() -> int:
     from core.daily_cycle import IG_DAILY_CYCLE_META_KEY, local_day_key
 
     tmp_e = Path(tempfile.mkdtemp())
-    config_e, arch_e, db_e, _ = _tmp_archiver(tmp_e)
+    config_e, arch_e, db_e, store_e = _tmp_archiver(tmp_e)
     config_e.db_path = str(tmp_e / "suite.db")
     config_e.scan_jitter_s = 0.0
     config_e.instagram = types.SimpleNamespace(daily_min=2, daily_max=2)
@@ -433,6 +443,8 @@ def main() -> int:
         arch_e._priority_users = _spy_priority_users
 
         plat_e = FakeDailyIGPlatform(config_e)
+        for u in plat_e.users:
+            store_e.add_user(plat_e.name, u)
         run_time_e = datetime.now(timezone.utc)
 
         res_e1: dict[str, dict] = {}
@@ -493,7 +505,9 @@ def main() -> int:
     )
     (cfg_dir_f / ".env").write_text("ENABLED_PLATFORMS=x\n", encoding="utf-8")
 
-    config_f, arch_f, db_f, _ = _tmp_archiver(tmp_f)
+    config_f, arch_f, db_f, store_f = _tmp_archiver(tmp_f)
+    for u in ("u1", "u2", "u3"):
+        store_f.add_user("x", u)
     db_path_f = tmp_f / "suite.db"
     config_f.db_path = str(db_path_f)
     config_f.scan_jitter_s = 0.0

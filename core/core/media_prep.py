@@ -184,6 +184,9 @@ class PrepResult:
                   sweep — never quarantine it, never register it raw. This is what
                   stops two workers (recorder sweep + archiver sweep) from
                   re-encoding the same file into the same output at once.
+    retry_later — set with ok=False when a split failed or is in backoff: the
+                  split's own backoff decides when to retry, so callers must not
+                  memoize the failure as permanent.
     """
     outputs:     list[Path]
     transformed: bool       = False
@@ -192,6 +195,7 @@ class PrepResult:
     ok:          bool       = True
     error:       str | None = None
     busy:        bool       = False
+    retry_later: bool       = False
     temps:       list[Path] = field(default_factory=list)  # intermediates to clean
 
     @classmethod
@@ -199,8 +203,8 @@ class PrepResult:
         return cls(outputs=[path])
 
     @classmethod
-    def failed(cls, error: str) -> "PrepResult":
-        return cls(outputs=[], ok=False, error=error)
+    def failed(cls, error: str, *, retry_later: bool = False) -> "PrepResult":
+        return cls(outputs=[], ok=False, error=error, retry_later=retry_later)
 
     @classmethod
     def busy_(cls) -> "PrepResult":
@@ -566,6 +570,10 @@ def _find_cli() -> str | None:
     return cli
 
 
+def _splitter_available() -> bool:
+    return _load_run_split() is not None or _find_cli() is not None
+
+
 def _segment_parts(src: Path) -> list[Path]:
     """Read AutoSplitter's <stem>_segments.txt to learn the exact part files it
     wrote (basenames, one per line), resolved against src's directory."""
@@ -581,8 +589,10 @@ def _cleanup_split_debris(src: Path) -> None:
     """Remove a failed split's partial parts + segment list so a retry (or the
     next sweep) starts clean and nothing half-written gets enqueued."""
     stem = glob.escape(src.stem)
+    ext = glob.escape(src.suffix)
     # Published parts and AutoSplitter's hidden in-progress parts alike.
-    for pattern in (f"{stem}_part[0-9][0-9][0-9]*", f".{stem}_part[0-9][0-9][0-9]*"):
+    for pattern in (f"{stem}_part[0-9][0-9][0-9]*{ext}",
+                    f".{stem}_part[0-9][0-9][0-9]*{ext}"):
         for stray in src.parent.glob(pattern):
             _unlink(stray)
     _unlink(src.parent / f"{src.stem}_segments.txt")
@@ -725,6 +735,7 @@ def _prep_lock(src: Path):
 
 _SPLIT_BACKOFF_BASE_S = 15 * 60       # first retry delay after a failed split
 _SPLIT_BACKOFF_MAX_S = 24 * 3600      # cap; the delay doubles per failure
+_SPLIT_BACKOFF_PRUNE_S = 7 * 24 * 3600  # prune stale files 7 days past `until`
 
 
 def _split_backoff_path(src: Path) -> Path:
@@ -755,7 +766,27 @@ def split_backoff_wait(src: Path) -> float:
     return max(0.0, until - time.time())
 
 
+def _prune_split_backoffs() -> None:
+    cutoff = time.time() - _SPLIT_BACKOFF_PRUNE_S
+    try:
+        entries = list(paths.locks_dir().glob("prep-*.backoff"))
+    except OSError:
+        return
+    for p in entries:
+        try:
+            data = json.loads(p.read_text(encoding="utf-8"))
+            stale = not isinstance(data, dict) or float(data["until"]) < cutoff
+        except (OSError, ValueError, KeyError, TypeError):
+            stale = True
+        if stale:
+            try:
+                p.unlink(missing_ok=True)
+            except OSError:
+                pass
+
+
 def _record_split_failure(src: Path) -> None:
+    _prune_split_backoffs()
     state = _split_backoff_state(src)
     raw_failures = state.get("failures", 0) if state is not None else 0
     prior = raw_failures if isinstance(raw_failures, int) and not isinstance(raw_failures, bool) else 0
@@ -837,13 +868,16 @@ def prepare(path: Path, *, split_seconds: float | None = None) -> PrepResult:
             if wait > 0:
                 return PrepResult.failed(
                     f"split backoff: earlier split of {path.name} failed; "
-                    f"retry in {math.ceil(wait / 60)} min")
+                    f"retry in {math.ceil(wait / 60)} min",
+                    retry_later=True)
             parts = _split(path, chunk_target)
             if parts is None:
-                _record_split_failure(path)
+                if _splitter_available():
+                    _record_split_failure(path)
                 return PrepResult.failed(
                     f"unprobeable and over the upload ceiling "
-                    f"({raw_size} B > {ceiling} B), split failed: {path.name}")
+                    f"({raw_size} B > {ceiling} B), split failed: {path.name}",
+                    retry_later=True)
             _clear_split_backoff(path)
             return PrepResult(outputs=parts, transformed=True, individual=True)
 
@@ -878,7 +912,8 @@ def prepare(path: Path, *, split_seconds: float | None = None) -> PrepResult:
         if wait > 0:
             return PrepResult.failed(
                 f"split backoff: earlier split of {path.name} failed; "
-                f"retry in {math.ceil(wait / 60)} min")
+                f"retry in {math.ceil(wait / 60)} min",
+                retry_later=True)
 
         # 1. Convert first (only when needed). The to-split source becomes the
         #    converted file so we split final, streamable bytes; the converted
@@ -908,9 +943,10 @@ def prepare(path: Path, *, split_seconds: float | None = None) -> PrepResult:
                 _cleanup_split_debris(converted)
             parts = _split(to_split, chunk_target)
             if parts is None:
-                _record_split_failure(path)
+                if _splitter_available():
+                    _record_split_failure(path)
                 _unlink(converted)                 # clean the intermediate
-                return PrepResult.failed(f"split failed: {path.name}")
+                return PrepResult.failed(f"split failed: {path.name}", retry_later=True)
             _clear_split_backoff(path)
             if converted is not None:
                 # The intermediate goes first so a kill between steps leaves
@@ -969,7 +1005,8 @@ def split_for_upload(path: Path) -> list[Path] | None:
             return None
         parts = _split(path)
         if parts is None:
-            _record_split_failure(path)
+            if _splitter_available():
+                _record_split_failure(path)
         else:
             _clear_split_backoff(path)
         return parts

@@ -50,6 +50,10 @@ from core import env
 from core.platform import paths as _osp
 
 log = logging.getLogger(__name__)
+# Last block-build error per platform, so a persistent one logs once.
+_last_block_error: dict[str, str] = {}
+# Auth requirement each platform's current block was built under.
+_block_require_auth: dict[str, bool] = {}
 
 load_dotenv(_osp.config_dir(_osp.SUITE) / ".env")
 
@@ -538,13 +542,22 @@ class Config:
             ):
                 block = None
                 if name in enabled and store.list_users(name):
+                    require_auth = dlp.enabled_for(name)
                     try:
-                        block = cls_.from_store(store, require_auth=dlp.enabled_for(name))
+                        block = cls_.from_store(store, require_auth=require_auth)
+                        _last_block_error.pop(name, None)
+                        _block_require_auth[name] = require_auth
                     except (RuntimeError, ValueError) as e:
-                        log.error("config: %s settings invalid (%s) — %s", name, e,
-                                  "keeping its previous settings" if prev is not None
-                                  else "platform off until fixed and the archiver restarts")
-                        block = prev
+                        keep_prev = prev is not None and _block_require_auth.get(name) == require_auth
+                        err = str(e)
+                        if _last_block_error.get(name) != err:
+                            _last_block_error[name] = err
+                            log.error("config: %s settings invalid (%s) — %s", name, e,
+                                      "keeping its previous settings with the live roster"
+                                      if keep_prev
+                                      else "platform off until fixed and the archiver restarts")
+                        block = (replace(prev, users=store.list_users(name))
+                                 if keep_prev else None)
                 built.append(block)
             x_cfg, tt_cfg, ig_cfg = built
 
@@ -593,7 +606,9 @@ class Config:
                 "`archiver config add --platform <x|tiktok|instagram> "
                 "--user <name>`, or add a user-managed folder via "
                 "`archiver local add <name>`, and ensure ENABLED_PLATFORMS "
-                f"includes that platform in .env. (config.toml: {store.path})"
+                "includes that platform in .env. If users exist, see the "
+                "'config: <platform> settings invalid' errors logged above. "
+                f"(config.toml: {store.path})"
             )
 
         output_dir = _opt("OUTPUT_DIR", "./downloads")

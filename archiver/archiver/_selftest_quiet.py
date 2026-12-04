@@ -137,7 +137,9 @@ def _run_scan(
     try:
         with tempfile.TemporaryDirectory() as td:
             tmp = Path(td)
-            config, arch, _, _ = _tmp_archiver(tmp)
+            config, arch, _, store = _tmp_archiver(tmp)
+            for u in plat.users:
+                store.add_user(plat.name, u)
             config.db_path = str(tmp / "suite.db")
             config.scan_jitter_s = 0.0
             arch._priority_users = lambda *a, **k: set()

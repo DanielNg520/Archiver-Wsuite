@@ -122,6 +122,12 @@ def test_concurrent_platform_loops_seam() -> None:
         return SimpleNamespace(name=name, users=("u1", "u2"),
                                inter_user_delay=lambda: 0.0)
 
+    def seed(a, plats):
+        for p in plats:
+            for u in p.users:
+                a.config.policy_store.add_user(p.name, u)
+        return plats
+
     rt = datetime.now(timezone.utc)
 
     # (a)+(b): overlap + distinct connections + real writes committed.
@@ -142,7 +148,7 @@ def test_concurrent_platform_loops_seam() -> None:
     results = {}
     t0 = time.perf_counter()
     asyncio.run(Archiver._run_platforms(
-        arch, [mkplat("instagram"), mkplat("x")], None, rt, results, None))
+        arch, seed(arch, [mkplat("instagram"), mkplat("x")]), None, rt, results, None))
     wall = time.perf_counter() - t0
     ok(len(results) == 4 and all(v["status"] == "ok" for v in results.values()),
        "all 4 (platform,user) pairs archived ok")
@@ -169,7 +175,7 @@ def test_concurrent_platform_loops_seam() -> None:
         done.append(platform.name); return {"status": "ok"}
     arch2._archive_user = au2
     asyncio.run(Archiver._run_platforms(
-        arch2, [mkplat("instagram"), mkplat("x")], None, rt, {}, None))
+        arch2, seed(arch2, [mkplat("instagram"), mkplat("x")]), None, rt, {}, None))
     ok(done == ["x", "x"],
        "healthy platform finished despite the other crashing (isolation holds)")
 
@@ -181,7 +187,7 @@ def test_concurrent_platform_loops_seam() -> None:
         await asyncio.sleep(0.02); inflight["n"] -= 1; return {"status": "ok"}
     arch3._archive_user = au3
     asyncio.run(Archiver._run_platforms(
-        arch3, [mkplat("instagram"), mkplat("x")], None, rt, {}, None))
+        arch3, seed(arch3, [mkplat("instagram"), mkplat("x")]), None, rt, {}, None))
     ok(inflight["peak"] == 1,
        "ARCHIVER_MAX_CONCURRENT_PLATFORMS=1 → never more than one loop in flight")
 
@@ -201,7 +207,7 @@ def test_concurrent_platform_loops_seam() -> None:
         order.append(username); return {"status": "ok"}
     arch4._archive_user = au4
     asyncio.run(Archiver._run_platforms(
-        arch4, [mkplat3("x", ("u2", "u1", "u3"))], None, rt, {}, None))
+        arch4, seed(arch4, [mkplat3("x", ("u2", "u1", "u3"))]), None, rt, {}, None))
     # u3 never scanned (front), then u1 (5d stale), then u2 (fresh) last.
     ok(order == ["u3", "u1", "u2"],
        f"staleness-first walk: never > stale > fresh ({order})")
@@ -220,7 +226,7 @@ def test_concurrent_platform_loops_seam() -> None:
     arch5._archive_user = au5
     roster = ("a", "b", "c", "d", "p1", "e", "f")
     asyncio.run(Archiver._run_platforms(
-        arch5, [mkplat3("x", roster)], None, rt, {}, None))
+        arch5, seed(arch5, [mkplat3("x", roster)]), None, rt, {}, None))
     ok(seq[0] == "p1", f"priority user leads the walk ({seq[:3]})")
     ok(seq.count("p1") >= 3,
        f"priority user re-injected multiple times ({seq.count('p1')}x: {seq})")
@@ -255,7 +261,7 @@ def test_concurrent_platform_loops_seam() -> None:
         seq2.append(username); return {"status": "ok"}
     arch6._archive_user = au6
     asyncio.run(Archiver._run_platforms(
-        arch6, [mkplat3("ap", ("quiet", "reg"))], None, rt, {}, None))
+        arch6, seed(arch6, [mkplat3("ap", ("quiet", "reg"))]), None, rt, {}, None))
     ok(seq2 and seq2[0] == "reg",
        f"auto-priority: regular poster leads the walk ({seq2})")
 
@@ -371,7 +377,11 @@ def test_stories_fast_lane_seam() -> None:
     ok(res == {}, "run_stories is a no-op when the lane is off (interval=0)")
 
     # lane ON: stub health + download_stories, assert iteration + no checkpoints
-    arch.config = SimpleNamespace(instagram=mkcfg(interval=10800.0))
+    ig_store = PolicyStore(Path(_tf.mkdtemp()) / "config.toml")
+    for u in ("a", "b"):
+        ig_store.add_user("instagram", u)
+    arch.config = SimpleNamespace(instagram=mkcfg(interval=10800.0),
+                                  policy_store=ig_store)
     async def healthy(p): return True
     arch._ensure_platform_healthy = healthy
     arch._deleting_users = lambda n: frozenset()

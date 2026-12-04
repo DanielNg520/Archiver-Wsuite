@@ -434,6 +434,10 @@ class Archiver:
         for i, username in enumerate(users):
             if i > 0:
                 await asyncio.sleep(platform.stories_inter_user_delay())
+            if self._left_roster("instagram", username):
+                log.info("[instagram/%s] stories skipped — left the roster mid-walk "
+                         "(banned, removed or deleting)", username)
+                continue
             key = f"instagram/{username} (stories)"
             if on_user is not None:
                 try:
@@ -578,11 +582,10 @@ class Archiver:
         re-adopt them — every user-list consumer filters through this."""
         return frozenset(self.config.policy_store.list_deleting(platform_name))
 
-    def _left_roster(self, platform_name: str, username: str,
-                     start_roster: frozenset[str]) -> bool:
-        """True when `username` left the roster after this walk began: banned,
-        marked deleting, or removed from `users` (another process included,
-        hence the reload). A user never on the stored roster stays scannable."""
+    def _left_roster(self, platform_name: str, username: str) -> bool:
+        """True when `username` should no longer be scanned: banned, marked
+        deleting, or (built-in platforms, whose roster is config.toml) no
+        longer in `users`. Reloads, so other processes' edits count."""
         store = self.config.policy_store
         try:
             store.reload()
@@ -590,7 +593,7 @@ class Archiver:
             log.debug("[%s] config.toml reload failed (%s)", platform_name, e)
         return (username in store.list_banned(platform_name)
                 or username in store.list_deleting(platform_name)
-                or (username in start_roster
+                or (platform_name in _BUILTIN_PLATFORM_NAMES
                     and username not in store.list_users(platform_name)))
 
     def _routes_dir_ready(self) -> bool:
@@ -806,8 +809,6 @@ class Archiver:
 
                 users = platform.users
                 deleting = self._deleting_users(platform.name)
-                start_roster = frozenset(
-                    self.config.policy_store.list_users(platform.name))
                 if deleting:
                     users = tuple(u for u in users if u not in deleting)
                 if user_filter:
@@ -888,11 +889,12 @@ class Archiver:
                 skip_gap = [False]
 
                 async def _scan(username: str) -> None:
-                    if self._left_roster(platform.name, username, start_roster):
+                    if self._left_roster(platform.name, username):
                         log.info("[%s/%s] skipped — left the roster mid-walk "
                                  "(banned, removed or deleting)",
                                  platform.name, username)
                         return
+                    slept = False
                     wait = quiet_wait_seconds(
                         getattr(platform, "quiet_hours", None),
                         salt=platform.name,
@@ -908,6 +910,7 @@ class Archiver:
                             except Exception:
                                 pass   # a status hook must never break the run
                         await asyncio.sleep(wait)
+                        slept = True
                     elif walked[0] > 0:
                         if skip_gap[0]:
                             log.debug(
@@ -920,9 +923,10 @@ class Archiver:
                             log.debug("[%s] inter-user pacing: sleeping %.0fs "
                                       "before @%s", platform.name, gap, username)
                             await asyncio.sleep(gap)
+                            slept = True
                     walked[0] += 1
                     skip_gap[0] = False
-                    if self._left_roster(platform.name, username, start_roster):
+                    if slept and self._left_roster(platform.name, username):
                         log.info("[%s/%s] skipped — left the roster mid-walk "
                                  "(banned, removed or deleting)",
                                  platform.name, username)

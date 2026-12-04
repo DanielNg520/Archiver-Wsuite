@@ -79,9 +79,9 @@ class PolicyStore:
         try:
             with self._path.open("rb") as f:
                 return tomllib.load(f)
-        except tomllib.TOMLDecodeError as e:
+        except (tomllib.TOMLDecodeError, UnicodeDecodeError) as e:
             raise RuntimeError(
-                f"config.toml is malformed: {e}. Fix or delete {self._path}."
+                f"config.toml is malformed or not UTF-8: {e}. Fix or delete {self._path}."
             ) from e
 
     def _persist(self) -> None:

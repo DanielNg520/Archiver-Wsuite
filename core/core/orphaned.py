@@ -450,7 +450,8 @@ def ingest_folder(
             # Couldn't prepare safely (bad/oversize file ffmpeg or AutoSplitter
             # refused). Leave the original in place and memoize so we don't keep
             # retrying it every sweep until the user replaces it.
-            if mtime is not None:
+            # A failed/backed-off split retries on its own backoff; never memoize it.
+            if mtime is not None and not prep.retry_later:
                 prepped[key] = mtime
                 p_dirty = True
             rep.failed += 1

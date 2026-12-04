@@ -640,6 +640,7 @@ def test_split_backoff(tmp: Path) -> None:
         wait_a = media_prep.split_backoff_wait(src)
         bf_path = media_prep._split_backoff_path(src)
         check(not res_a.ok, "failed split: prepare() returns ok=False")
+        check(res_a.retry_later, "failed split: retry_later is set")
         check(len(calls) == 1, "failed split: _split called once")
         check(850 < wait_a <= 900,
               f"failed split: backoff wait in (850, 900] (got {wait_a:.1f})")
@@ -650,6 +651,7 @@ def test_split_backoff(tmp: Path) -> None:
         res_b = media_prep.prepare(src)
         check(not res_b.ok and (res_b.error or "").startswith("split backoff:"),
               "while in backoff: prepare() returns ok=False with 'split backoff:' error")
+        check(res_b.retry_later, "while in backoff: retry_later is set")
         check(len(calls) == 1, "while in backoff: prepare() does not call _split")
 
         res_c = media_prep.split_for_upload(src)
@@ -664,6 +666,7 @@ def test_split_backoff(tmp: Path) -> None:
         data_d = json.loads(bf_path.read_text(encoding="utf-8"))
         check(not res_d.ok and len(calls) == 2,
               "after backoff expiry: prepare() retries _split (calls == 2)")
+        check(res_d.retry_later, "after backoff expiry, failed again: retry_later is set")
         check(data_d.get("failures") == 2,
               f"second failed split: backoff JSON failures == 2 (got {data_d.get('failures')})")
         check(1750 < wait_d <= 1800,
@@ -689,6 +692,7 @@ def test_split_backoff(tmp: Path) -> None:
 
 def test_cleanup_split_debris(tmp: Path) -> None:
     print("\n── media_prep _cleanup_split_debris ──")
+    check(not media_prep.PrepResult.failed("x").retry_later, "PrepResult.failed defaults retry_later to False")
     folder = tmp / "debris"
     folder.mkdir(parents=True)
     src = folder / "a[1].mp4"
@@ -703,6 +707,7 @@ def test_cleanup_split_debris(tmp: Path) -> None:
     kept = [
         folder / "a[1]_party.mp4",
         folder / "a1_part001.mp4",
+        folder / "a[1]_part004.ts",
     ]
     for p in (*removed, *kept):
         p.write_bytes(b"x")
@@ -713,6 +718,51 @@ def test_cleanup_split_debris(tmp: Path) -> None:
         check(not p.exists(), f"debris removed: {p.name}")
     for p in kept:
         check(p.exists(), f"non-debris survived: {p.name}")
+
+
+def test_split_backoff_env_and_prune(tmp: Path) -> None:
+    print("\n── media_prep split backoff missing-splitter guard and prune ──")
+    src = tmp / "envfail.mp4"
+    src.write_bytes(b"x")
+
+    orig_load_run_split = media_prep._load_run_split
+    orig_find_cli = media_prep._find_cli
+    media_prep._load_run_split = lambda: None
+    media_prep._find_cli = lambda: None
+    try:
+        check(media_prep._split(src) is None,
+              "missing splitter: _split() returns None")
+        check(not media_prep._splitter_available(),
+              "missing splitter: _splitter_available() is False")
+    finally:
+        media_prep._load_run_split = orig_load_run_split
+        media_prep._find_cli = orig_find_cli
+
+    locks_dir = media_prep.paths.locks_dir()
+    locks_dir.mkdir(parents=True, exist_ok=True)
+    now = time.time()
+    stale = locks_dir / "prep-selftest-stale.backoff"
+    fresh = locks_dir / "prep-selftest-fresh.backoff"
+    junk = locks_dir / "prep-selftest-junk.backoff"
+    stale.write_text(json.dumps({
+        "sig": [1, 1],
+        "failures": 3,
+        "until": now - media_prep._SPLIT_BACKOFF_PRUNE_S - 60,
+    }), encoding="utf-8")
+    fresh.write_text(json.dumps({
+        "sig": [1, 1],
+        "failures": 1,
+        "until": now + 600,
+    }), encoding="utf-8")
+    junk.write_text("not json", encoding="utf-8")
+    try:
+        media_prep._prune_split_backoffs()
+        check(not stale.exists(), "prune removes stale backoff file")
+        check(not junk.exists(), "prune removes unreadable backoff file")
+        check(fresh.exists(), "prune keeps fresh backoff file")
+    finally:
+        for p in (stale, fresh, junk):
+            p.unlink(missing_ok=True)
 
 
 def test_recover_oversize_skips_backoff(tmp: Path) -> None:
@@ -774,6 +824,7 @@ def main() -> None:
         test_kill_between_convert_and_split(tmp)
         test_split_backoff(tmp)
         test_cleanup_split_debris(tmp)
+        test_split_backoff_env_and_prune(tmp)
         test_recover_oversize_skips_backoff(tmp)
     test_clean_upload_name()
     test_split_seconds_from_minutes()

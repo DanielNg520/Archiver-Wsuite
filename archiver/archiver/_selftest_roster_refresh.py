@@ -259,6 +259,14 @@ def scenario_reload_and_malformed() -> None:
         "case4: failed reload keeps previous data",
     )
 
+    cfg_path.write_bytes(b'[platform.x]\nusers = ["caf\xe9"]\n')
+    raised_utf8 = False
+    try:
+        reader.reload()
+    except RuntimeError:
+        raised_utf8 = True
+    check(raised_utf8, "case4: reload raises RuntimeError on non-UTF-8 config")
+
 
 def scenario_config_refreshed() -> None:
     suite_cfg = Path(os.environ["ARCHIVER_SUITE_CONFIG"])
@@ -647,11 +655,27 @@ def scenario_platform_block_isolation() -> None:
         PolicyStore().add_user("x", "b")
         PolicyStore().add_user("tiktok", "t2")
         r = cfg.refreshed()
-        check(r.x is cfg.x, "case10: broken x block keeps previous settings")
+        check(r.x is not None and r.x.users == ("a", "b")
+              and r.x.auth_token == cfg.x.auth_token,
+              "case10: broken x block keeps previous settings with the live roster")
         check(
             r.tiktok is not None and r.tiktok.users == ("t1", "t2"),
             "case10: healthy tiktok block still refreshes",
         )
+
+        PolicyStore().set("download_enabled", False, platform="x")
+        r_off = cfg.refreshed()
+        check(
+            r_off.x is not None,
+            "case10: download-off x block builds without credentials",
+        )
+        PolicyStore().set("download_enabled", True, platform="x")
+        r_on = r_off.refreshed()
+        check(
+            r_on.x is None,
+            "case10: enabling download without credentials turns x off, not the credential-less block",
+        )
+        PolicyStore().unset("download_enabled", platform="x")
 
         os.environ["X_AUTH_TOKEN"] = saved_env["X_AUTH_TOKEN"] or "fake_auth_token"
         suite_cfg.write_text("not valid toml = = [\n", encoding="utf-8")

@@ -457,6 +457,51 @@ def _test_x1_x2_notfound() -> None:
                 tripped_on_index == 4 and _FAKE_DATAJOB_URLS == [],
                 "13. No resolved user this run: no probe, AuthError on the 5th",
             )
+
+        # 14. Persisted x_last_resolved probed when new run opens on dead accounts
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            cfg = _make_x_config(tmp, ("ok_a",))
+            _FAKE_OUTPUT_DIR = Path(cfg.output_dir)
+            _FAKE_BEHAVIORS.clear()
+            _FAKE_BEHAVIORS["ok_a"] = {"lines": [], "write_media": True}
+            _FAKE_DATAJOB_ALIVE = True
+            db = ItemStore.open(str(tmp / "suite.db"))
+            XPlatform(cfg).download("ok_a", db)
+            check(
+                db.meta_get("x_last_resolved") == "ok_a",
+                "14. A resolved profile is persisted as x_last_resolved",
+            )
+
+            _FAKE_BEHAVIORS["ok_b"] = {"lines": []}
+            XPlatform(_make_x_config(tmp, ("ok_b",))).download("ok_b", db)
+            check(
+                db.meta_get("x_last_resolved") == "ok_a",
+                "14. A pass with no new files does not overwrite x_last_resolved",
+            )
+
+            nf_users = tuple(f"nf_early_{i}" for i in range(7))
+            cfg_b = _make_x_config(tmp, nf_users)
+            for u in nf_users:
+                _FAKE_BEHAVIORS[u] = {
+                    "lines": ["NotFoundError: Requested user could not be found"],
+                }
+            _FAKE_DATAJOB_URLS.clear()
+            _FAKE_DATAJOB_ALIVE = True
+            plat_b = XPlatform(cfg_b)
+            auth_tripped = False
+            try:
+                for u in nf_users:
+                    plat_b.download(u, db)
+            except AuthError:
+                auth_tripped = True
+            all_struck = all(db.meta_get(f"x_notfound:{u}") == "1" for u in nf_users)
+            check(
+                not auth_tripped
+                and _FAKE_DATAJOB_URLS == ["https://x.com/ok_a/info"] * 2
+                and all_struck,
+                "14. Run opening on dead accounts probes the persisted profile early; no AuthError, every strike recorded",
+            )
     finally:
         _FAKE_BEHAVIORS.clear()
         _FAKE_OUTPUT_DIR = None
@@ -471,12 +516,14 @@ def _test_x3_orchestrator() -> None:
         # 9. X3 gap skip via orchestrator
         with tempfile.TemporaryDirectory() as td:
             tmp = Path(td)
-            config, arch, _, _ = _tmp_archiver(tmp)
+            config, arch, _, store = _tmp_archiver(tmp)
             config.db_path = str(tmp / "suite.db")
             config.scan_jitter_s = 0.0
             arch._priority_users = lambda *a, **k: set()
 
             plat = FakeXPlatform()
+            for u in plat.users:
+                store.add_user(plat.name, u)
             res: dict = {}
             _run(
                 arch._run_one_platform(
@@ -504,13 +551,15 @@ def _test_x3_orchestrator() -> None:
         # 10. X3 circuit-tripped
         with tempfile.TemporaryDirectory() as td:
             tmp = Path(td)
-            config, arch, _, _ = _tmp_archiver(tmp)
+            config, arch, _, store = _tmp_archiver(tmp)
             config.db_path = str(tmp / "suite.db")
             config.scan_jitter_s = 0.0
             arch._priority_users = lambda *a, **k: set()
             arch._tripped.add("x")
 
             plat = FakeXPlatform()
+            for u in plat.users:
+                store.add_user(plat.name, u)
             res = {}
             _run(
                 arch._run_one_platform(

@@ -186,6 +186,7 @@ class Platform(abc.ABC):
         self._consec_notfound = 0
         self._session_alive = False
         self._last_resolved: str | None = None   # last profile that resolved this run
+        self._early_probe_done = False   # one probe per run to prove the session
         self.last_not_found = False
 
     def download_root(self, username: str) -> Path:
@@ -221,6 +222,12 @@ class Platform(abc.ABC):
         missing = not_found and new == 0
         self.last_not_found = missing
         if missing:
+            if not self._session_alive and not self._early_probe_done:
+                # A run that opens on dead accounts would defer their strikes
+                # forever; one probe of a known-good profile proves the session.
+                self._early_probe_done = True
+                if self._session_probe():
+                    self._session_alive = True
             self._consec_notfound += 1
             if self._consec_notfound >= self._SESSION_DEATH_THRESHOLD:
                 if self._session_probe():
@@ -229,6 +236,7 @@ class Platform(abc.ABC):
                         "resolves — session alive, streak reset",
                         self.name, self._consec_notfound, self._last_resolved)
                     self._consec_notfound = 0
+                    self._session_alive = True
                     return
                 msg = (
                     f"{self.name} session appears dead: "
@@ -482,6 +490,7 @@ class XPlatform(Platform):
     )
     # Owner-approved 3-strike retirement (lanes ADR X2).
     _NOTFOUND_STRIKES = 3
+    _LAST_RESOLVED_KEY = "x_last_resolved"
 
     def __init__(self, config: "Config"):
         super().__init__(config)
@@ -708,7 +717,13 @@ class XPlatform(Platform):
             db.meta_set(deepwalk_key, next_deepwalk)
 
         new = _register_new_files(self.name, username, user_dir, before, db)
+        if self._last_resolved is None:
+            # A profile that resolved in an earlier run lets the probe work
+            # even when this run opens on dead accounts.
+            self._last_resolved = db.meta_get(self._LAST_RESOLVED_KEY) or None
         self._record_notfound_outcome(detector.not_found, new, username)
+        if new > 0:
+            db.meta_set(self._LAST_RESOLVED_KEY, username)
         self._record_notfound_strike(username, detector.not_found and new == 0, db)
         return new
 
