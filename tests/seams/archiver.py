@@ -97,7 +97,7 @@ def test_concurrent_platform_loops_seam() -> None:
     section("Seam 34: concurrent platform loops (own connection, isolation)")
     from types import SimpleNamespace
     from datetime import datetime, timezone
-    from core import ItemStore
+    from core import ItemStore, PolicyStore
     from archiver.orchestrator import Archiver
 
     fd, db_path = tempfile.mkstemp(suffix=".db")
@@ -108,7 +108,8 @@ def test_concurrent_platform_loops_seam() -> None:
         a = object.__new__(Archiver)
         a.config = SimpleNamespace(db_path=db_path, max_concurrent_platforms=max_conc,
                                    scan_jitter_s=0.0, priority_reinject_users=8,
-                                   priority_reinject_seconds=1800.0)
+                                   priority_reinject_seconds=1800.0,
+                                   policy_store=PolicyStore(Path(tempfile.mkdtemp()) / "config.toml"),)
         a._tripped = set()
         a._fetches = lambda p: True
         a._deleting_users = lambda n: frozenset()
