@@ -139,8 +139,6 @@ Single agent doc for this repo. Read first. Traps: `CLAUDE.md`. Architecture: `R
 ## Carryover
 
 ### [Per-platform-loop-lanes-adr.md](Per-platform-loop-lanes-adr.md) - Accepted; Live
-- **Next:** approved plan step 6: close-out (owner, 2026-12-04).
-- **Step 6:** restart archiver and dispatcher to load the committed review fixes; recorder reloads itself when the manual record exits.
 - **Seam:** splitter edits are imported lazily from the sibling checkout; a process that already split keeps old code until restarted.
 - **Watch:** First live user add should log `Users added (...); restarting archiver service`, then start cleanly; verified only by selftest and temporary systemd unit.
 - **Watch:** X run started 2026-12-04 07:04 (after roster-reload fix) must pass retired accounts without `session appears dead` or circuit trip; check `archiver.out.log`.
