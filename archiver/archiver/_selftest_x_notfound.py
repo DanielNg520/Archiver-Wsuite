@@ -115,6 +115,24 @@ class _FakeDownloadJob:
             media_path.write_bytes(b"x" * 300)
 
 
+_FAKE_DATAJOB_URLS: list[str] = []
+_FAKE_DATAJOB_ALIVE = True
+
+
+class _FakeDataJob:
+    def __init__(self, url: str, file=None, **kwargs) -> None:
+        self.url = url
+        self.exception = None
+        self.data: list = []
+
+    def run(self) -> None:
+        _FAKE_DATAJOB_URLS.append(self.url)
+        if _FAKE_DATAJOB_ALIVE:
+            self.data.append((2, {"category": "twitter", "subcategory": "info", "id": 1, "name": "ok"}))
+        else:
+            self.data.append((2, {"category": "twitter", "subcategory": "info"}))
+
+
 class FakeXPlatform:
     name = "x"
     fetches = True
@@ -147,9 +165,11 @@ class FakeXPlatform:
 
 
 def _test_x1_x2_notfound() -> None:
-    global _FAKE_OUTPUT_DIR
+    global _FAKE_OUTPUT_DIR, _FAKE_DATAJOB_ALIVE
     orig_download_job = gallery_dl.job.DownloadJob
+    orig_data_job = gallery_dl.job.DataJob
     gallery_dl.job.DownloadJob = _FakeDownloadJob
+    gallery_dl.job.DataJob = _FakeDataJob
     try:
         # 1. X1 suspended + detector handler cleanup
         with tempfile.TemporaryDirectory() as td:
@@ -349,10 +369,99 @@ def _test_x1_x2_notfound() -> None:
                 tripped_on_index == 4 and no_strikes,
                 "8. Streak trips on 5th consecutive not-found with no strike meta written",
             )
+
+        # 11. Live session: 7 adjacent dead after a resolved user
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            nf_users = tuple(f"nf_live_{i}" for i in range(7))
+            users = ("ok_a", *nf_users)
+            cfg = _make_x_config(tmp, users)
+            _FAKE_OUTPUT_DIR = Path(cfg.output_dir)
+            _FAKE_BEHAVIORS.clear()
+            _FAKE_BEHAVIORS["ok_a"] = {"lines": []}
+            for u in nf_users:
+                _FAKE_BEHAVIORS[u] = {
+                    "lines": ["NotFoundError: Requested user could not be found"],
+                }
+            _FAKE_DATAJOB_URLS.clear()
+            _FAKE_DATAJOB_ALIVE = True
+            db = ItemStore.open(str(tmp / "suite.db"))
+            plat = XPlatform(cfg)
+            auth_tripped = False
+            try:
+                for u in users:
+                    plat.download(u, db)
+            except AuthError:
+                auth_tripped = True
+            all_struck = all(db.meta_get(f"x_notfound:{u}") == "1" for u in nf_users)
+            check(
+                not auth_tripped
+                and _FAKE_DATAJOB_URLS == ["https://x.com/ok_a/info"]
+                and all_struck,
+                "11. Live session: probe resets the streak; 7 dead after a resolved user strike, no AuthError",
+            )
+
+        # 12. Dead session after a resolved user
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            nf_users = tuple(f"nf_dead_{i}" for i in range(5))
+            users = ("ok_a", *nf_users)
+            cfg = _make_x_config(tmp, users)
+            _FAKE_OUTPUT_DIR = Path(cfg.output_dir)
+            _FAKE_BEHAVIORS.clear()
+            _FAKE_BEHAVIORS["ok_a"] = {"lines": []}
+            for u in nf_users:
+                _FAKE_BEHAVIORS[u] = {
+                    "lines": ["NotFoundError: Requested user could not be found"],
+                }
+            _FAKE_DATAJOB_URLS.clear()
+            _FAKE_DATAJOB_ALIVE = False
+            db = ItemStore.open(str(tmp / "suite.db"))
+            plat = XPlatform(cfg)
+            tripped_on_index = -1
+            for idx, u in enumerate(users):
+                try:
+                    plat.download(u, db)
+                except AuthError:
+                    tripped_on_index = idx
+                    break
+            check(
+                tripped_on_index == 5
+                and _FAKE_DATAJOB_URLS == ["https://x.com/ok_a/info"],
+                "12. Dead session: failed probe still raises AuthError on the 5th dead",
+            )
+        _FAKE_DATAJOB_ALIVE = True
+
+        # 13. No resolved user this run: no probe, AuthError on the 5th
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            users = tuple(f"nf_noprobe_{i}" for i in range(5))
+            cfg = _make_x_config(tmp, users)
+            _FAKE_OUTPUT_DIR = Path(cfg.output_dir)
+            _FAKE_BEHAVIORS.clear()
+            for u in users:
+                _FAKE_BEHAVIORS[u] = {
+                    "lines": ["NotFoundError: Requested user could not be found"],
+                }
+            _FAKE_DATAJOB_URLS.clear()
+            db = ItemStore.open(str(tmp / "suite.db"))
+            plat = XPlatform(cfg)
+            tripped_on_index = -1
+            for idx, u in enumerate(users):
+                try:
+                    plat.download(u, db)
+                except AuthError:
+                    tripped_on_index = idx
+                    break
+            check(
+                tripped_on_index == 4 and _FAKE_DATAJOB_URLS == [],
+                "13. No resolved user this run: no probe, AuthError on the 5th",
+            )
     finally:
         _FAKE_BEHAVIORS.clear()
         _FAKE_OUTPUT_DIR = None
         gallery_dl.job.DownloadJob = orig_download_job
+        gallery_dl.job.DataJob = orig_data_job
 
 
 def _test_x3_orchestrator() -> None:

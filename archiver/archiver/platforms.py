@@ -185,6 +185,7 @@ class Platform(abc.ABC):
         # tells the orchestrator the last user ended not-found with zero media.
         self._consec_notfound = 0
         self._session_alive = False
+        self._last_resolved: str | None = None   # last profile that resolved this run
         self.last_not_found = False
 
     def download_root(self, username: str) -> Path:
@@ -206,20 +207,29 @@ class Platform(abc.ABC):
         """Local (start, end) hour window when this platform pauses, or None."""
         return None
 
-    def _record_notfound_outcome(self, not_found: bool, new: int) -> None:
+    def _record_notfound_outcome(self, not_found: bool, new: int, username: str | None = None) -> None:
         """Track consecutive not-found+empty users to detect a dead session.
 
         Any resolved profile breaks the streak (even with zero new files) and
         marks `_session_alive`. X has ~150 users mostly yielding 0 new and up
         to ~25 dead ones; resetting only on media would let dead users
         accumulate across a whole run and trip X's circuit every run. A dead
-        session reports EVERY profile not-found, so the guard still fires.
+        session reports EVERY profile not-found, so the guard still fires. At
+        the threshold `_session_probe` re-checks a profile that resolved this
+        run; if it still resolves the streak resets instead.
         """
         missing = not_found and new == 0
         self.last_not_found = missing
         if missing:
             self._consec_notfound += 1
             if self._consec_notfound >= self._SESSION_DEATH_THRESHOLD:
+                if self._session_probe():
+                    log.warning(
+                        "%s: %d consecutive profiles not found, but @%s still "
+                        "resolves — session alive, streak reset",
+                        self.name, self._consec_notfound, self._last_resolved)
+                    self._consec_notfound = 0
+                    return
                 msg = (
                     f"{self.name} session appears dead: "
                     f"{self._consec_notfound} consecutive profiles reported "
@@ -231,6 +241,13 @@ class Platform(abc.ABC):
         else:
             self._consec_notfound = 0
             self._session_alive = True
+            if username:
+                self._last_resolved = username
+
+    def _session_probe(self) -> bool:
+        """Whether the session still resolves a known-good profile. Platforms
+        without a cheap probe return False (the streak guard then fires)."""
+        return False
 
     @property
     @abc.abstractmethod
@@ -517,6 +534,36 @@ class XPlatform(Platform):
     def seed_archive(self, username: str, entries: Iterable[str]) -> int:
         return _seed_gallery_dl_sqlite(self.archive_path(username), entries)
 
+    def _session_probe(self) -> bool:
+        """One profile lookup (`/info`, no download) of a user that resolved
+        earlier this run. Under _GDL_LOCK with X cookies, like download()."""
+        if not self._last_resolved:
+            return False
+        import gallery_dl.config
+        import gallery_dl.job
+        url = f"https://x.com/{self._last_resolved}/info"
+        try:
+            with _GDL_LOCK:
+                gallery_dl.config.clear()
+                gallery_dl.config.set(("extractor", "twitter"), "cookies", {
+                    "auth_token": self.x_cfg.auth_token,
+                    "ct0":        self.x_cfg.ct0,
+                    "twid":       self.x_cfg.twid,
+                })
+                job = gallery_dl.job.DataJob(url, file=None)
+                job.run()
+        except Exception as e:
+            log.warning("  session probe %s failed: %s", url, e)
+            return False
+        # A resolved profile carries user fields; a suspended/unresolved one
+        # yields a bare {category, subcategory} dict with no error.
+        alive = job.exception is None and any(
+            isinstance(msg[-1], dict) and msg[-1].get("id")
+            for msg in job.data)
+        log.info("  session probe @%s: %s", self._last_resolved,
+                 "alive" if alive else f"failed ({job.exception})")
+        return alive
+
     def download(self, username: str, db: "ItemStore") -> int:
         import gallery_dl.config
         import gallery_dl.job
@@ -661,7 +708,7 @@ class XPlatform(Platform):
             db.meta_set(deepwalk_key, next_deepwalk)
 
         new = _register_new_files(self.name, username, user_dir, before, db)
-        self._record_notfound_outcome(detector.not_found, new)
+        self._record_notfound_outcome(detector.not_found, new, username)
         self._record_notfound_strike(username, detector.not_found and new == 0, db)
         return new
 
