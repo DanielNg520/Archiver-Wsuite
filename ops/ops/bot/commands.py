@@ -98,12 +98,29 @@ def run_cli(
 
 
 def start_record(
-    recorder_bin: str, handle: str
+    recorder_bin: str, handle: str, log_dir: Path | None = None
 ) -> tuple[subprocess.Popen, typing.IO[bytes]]:
-    log = tempfile.TemporaryFile()
+    argv = [recorder_bin, "record", "--user", handle]
+    log: typing.IO[bytes] | None = None
     try:
+        if log_dir is not None:
+            try:
+                log_dir.mkdir(parents=True, exist_ok=True)
+                log = open(log_dir / f"{handle}.log", "w+b")
+                stamp = time.strftime("%Y-%m-%d %H:%M:%S")
+                log.write(f"=== {stamp} {argv} ===\n".encode("utf-8"))
+                log.flush()
+            except OSError:
+                if log is not None:
+                    try:
+                        log.close()
+                    except OSError:
+                        pass
+                    log = None
+        if log is None:
+            log = tempfile.TemporaryFile()
         proc = subprocess.Popen(
-            [recorder_bin, "record", "--user", handle],
+            argv,
             stdin=subprocess.DEVNULL,
             stdout=log,
             stderr=subprocess.STDOUT,
@@ -111,7 +128,8 @@ def start_record(
         )
         return proc, log
     except BaseException:
-        log.close()
+        if log is not None:
+            log.close()
         raise
 
 

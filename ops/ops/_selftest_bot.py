@@ -1133,6 +1133,96 @@ def test_send_daily_report_once() -> None:
     )
 
 
+def test_broadcast_end_replaces_start() -> None:
+    class FakeAPI:
+        def __init__(self) -> None:
+            self.sent: list[tuple[int, str]] = []
+            self.deleted: list[tuple[int, int]] = []
+            self._next_id = 200
+
+        def send_message(self, chat_id: int, text: str) -> int:
+            self._next_id += 1
+            self.sent.append((chat_id, text))
+            return self._next_id
+
+        def delete_message(self, chat_id: int, message_id: int) -> None:
+            self.deleted.append((chat_id, message_id))
+
+    with tempfile.TemporaryDirectory() as td:
+        state = BotState(Path(td))
+        api = FakeAPI()
+        chats = frozenset({777})
+        clock = lambda: 1000.0
+
+        failed1 = loop._broadcast(api, state, chats, "alice", None, clock)
+        ok(failed1 == frozenset(), "broadcast replace: start alice returns empty")
+        ok(state.get_report(777) == 201, "broadcast replace: start alice report == 201")
+        ok(api.deleted == [], "broadcast replace: start alice deletes nothing")
+
+        failed2 = loop._broadcast(api, state, chats, None, "alice", clock)
+        ok(failed2 == frozenset(), "broadcast replace: end alice returns empty")
+        ok((777, 201) in api.deleted, "broadcast replace: end alice deletes 201")
+        ok(state.get_report(777) == 202, "broadcast replace: end alice report == 202")
+
+        failed3 = loop._broadcast(api, state, chats, "bob", None, clock)
+        ok(failed3 == frozenset(), "broadcast replace: start bob returns empty")
+        ok((777, 202) in api.deleted, "broadcast replace: start bob deletes 202")
+        ok(state.get_report(777) == 203, "broadcast replace: start bob report == 203")
+        ok(
+            api.deleted == [(777, 201), (777, 202)],
+            "broadcast replace: deleted matches [(777, 201), (777, 202)]",
+        )
+
+
+def test_start_record_persists_log() -> None:
+    with tempfile.TemporaryDirectory() as td:
+        log_dir = Path(td) / "record"
+
+        proc, f = commands.start_record("/bin/echo", "alice", log_dir)
+        rc, out = commands.wait_record(proc, f)
+        ok(rc == 0, "start_record: rc == 0 with log_dir")
+        ok(out.startswith("=== "), "start_record: output starts with header")
+        lines = out.splitlines()
+        ok(
+            bool(lines) and "'alice'" in lines[0],
+            "start_record: header line contains 'alice'",
+        )
+        ok(
+            out.endswith("record --user alice\n"),
+            "start_record: output ends with command output",
+        )
+        log_file = log_dir / "alice.log"
+        ok(
+            log_file.read_text(encoding="utf-8") == out,
+            "start_record: output persists in log file after close",
+        )
+
+        log_file.write_text("stale\n", encoding="utf-8")
+        proc2, f2 = commands.start_record("/bin/echo", "alice", log_dir)
+        rc2, _out2 = commands.wait_record(proc2, f2)
+        ok(rc2 == 0, "start_record: rc == 0 on second run")
+        ok(
+            "stale" not in log_file.read_text(encoding="utf-8"),
+            "start_record: second run replaces previous log file",
+        )
+
+        blocker = Path(td) / "blocker"
+        blocker.write_text("x", encoding="utf-8")
+        proc3, f3 = commands.start_record("/bin/echo", "alice", blocker / "sub")
+        rc3, out3 = commands.wait_record(proc3, f3)
+        ok(
+            rc3 == 0 and out3 == "record --user alice\n",
+            "start_record: unwritable log_dir falls back to TemporaryFile",
+        )
+
+        proc4, f4 = commands.start_record("/bin/echo", "alice")
+        rc4, out4 = commands.wait_record(proc4, f4)
+        ok(
+            rc4 == 0 and out4 == "record --user alice\n",
+            "start_record: wait_record output == 'record --user alice\\n' when omitted",
+        )
+
+
 def main() -> int:
     print("ops.bot selftest")
     test_parse_command()
@@ -1146,6 +1236,8 @@ def main() -> int:
     test_read_env_file_export_and_comments()
     test_broadcast_retry()
     test_loop_broadcast_retry_nonblocking()
+    test_broadcast_end_replaces_start()
+    test_start_record_persists_log()
     test_usage_hint()
     test_daily_command_and_state()
     test_loop_daily_report()

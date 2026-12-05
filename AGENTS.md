@@ -3,7 +3,7 @@
 Single agent doc for this repo. Read first. Traps: `CLAUDE.md`. Architecture: `README.md`. Code map: `DESIGN.md`.
 
 ## Findings
-
+- F39 [medium · 2 · 2026-12-04→2026-12-04] `recorder record` (bot `/record`): hung hours after `InstanceLock`, before `tiktok.lock`; cause unknown (verified). Next time: `kill -USR1 <pid>`, read `~/.local/log/record/<handle>.log`.
 
 ## Commands
 
@@ -64,6 +64,8 @@ Single agent doc for this repo. Read first. Traps: `CLAUDE.md`. Architecture: `R
 - Media writers publish atomically (convert stages hidden `.<name>` via `.tgtmp`, rename reveals; split parts hidden until published; send-time temp dotfile); sweep dotfile/extension filters plus Seams 6/7 keep debris out.
 - `recorder record --user X` reloads the service on every exit path; `--no-reload` only when the caller reloads itself.
 - `ops unload recorder` also SIGTERMs a manual `recorder record` (`health.foreground_pid`), touching `recorder_suppress_reload_flag` so it skips its reload.
+- `recorder record` polls up to 600s to take `InstanceLock("recorder")` (`_acquire_recorder_lock`); the pid file is never waited on. A stopped manual run may still be remuxing.
+- Recorder CLI processes dump all thread stacks to stderr on `SIGUSR1` (`faulthandler`). Trap: a process started before 2026-12-04 dies on SIGUSR1.
 - Dispatcher whole-batch failures always set `retry_after` (`stall_backoff_s`, 300s); schema v5 `items.retry_after` gates `claim_next`/`claim_batch`.
 - Dispatcher wedged on one upload with Telegram route loss: `ops restart dispatcher` is the known unstick.
 - Stale `tiktok.lock` with service down: `ops restart recorder`; if still held and its pid is dead, remove it (`ops/RUNBOOK.md`).
@@ -166,6 +168,8 @@ Last audit: 2026-12-04 wrap-up (audited through `d065a4e`; 0 new findings).
 - Non-detached runs post `running: <cmd>`, then a thread edits it to ✓/✗ with exit code and output tail; timeouts 120s, 600s, 3600s per verb.
 - Self-affecting ops verbs (install, uninstall, update, load/unload all or bot, restart bot) reply first, then detach; output in `~/.local/log/bot-detached.log`.
 - `ops update --no-watch` exists for the bot; `/update` always appends it.
+- `/record` output goes to `~/.local/log/record/<handle>.log`, replaced each run, outside logrotate's `*.log` glob; unwritable dir falls back to a temp file.
+- Recording notices replace each other: start and end send first, then delete the chat's previous report, so only the latest status stays.
 
 ### Standing traps
 - Test-writing: DeepSeek failed fake-heavy selftests three rounds; agy wrote all four first try (2026-10-15). Prefer agy for new tests.

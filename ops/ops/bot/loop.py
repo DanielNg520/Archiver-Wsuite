@@ -105,6 +105,7 @@ def _handle_command(
     clock: Callable[[], float],
     config_dir: Path | None = None,
     db_path: Path | None = None,
+    detached_log: Path | None = None,
 ) -> None:
     if cmd_name == "status":
         live_data = core.heartbeat.read_live(lock_path)
@@ -164,7 +165,11 @@ def _handle_command(
             reply = _format_failure("list", rc, out)
         _send_and_track(api, state, chat_id, reply, clock)
     elif cmd_name == "record":
-        proc, log_file = commands.start_record(bins["recorder"], handle)
+        proc, log_file = commands.start_record(
+            bins["recorder"],
+            handle,
+            detached_log.parent / "record" if detached_log is not None else None,
+        )
         for _ in range(20):
             if proc.poll() is not None:
                 break
@@ -263,7 +268,27 @@ def _process_updates(
             clock,
             config_dir=config_dir,
             db_path=db_path,
+            detached_log=detached_log,
         )
+
+
+def _replace_report(
+    api: Any,
+    state: Any,
+    chat_id: int,
+    text: str,
+    clock: Callable[[], float],
+) -> None:
+    prev_msg_id = state.get_report(chat_id)
+    msg_id = _send_and_track(api, state, chat_id, text, clock)
+    if msg_id is not None:
+        state.set_report(chat_id, msg_id)
+    if prev_msg_id is not None and prev_msg_id != msg_id:
+        try:
+            api.delete_message(chat_id, prev_msg_id)
+        except TelegramError:
+            pass
+        state.forget(chat_id, prev_msg_id)
 
 
 def _broadcast(
@@ -279,18 +304,7 @@ def _broadcast(
         text = f"\U0001F534 recording started: @{current_user}"
         for chat_id in chats:
             try:
-                prev_msg_id = state.get_report(chat_id)
-                if prev_msg_id is not None:
-                    try:
-                        api.delete_message(chat_id, prev_msg_id)
-                    except TelegramError:
-                        pass
-                    state.forget(chat_id, prev_msg_id)
-                msg_id = _send_and_track(
-                    api, state, chat_id, text, clock
-                )
-                if msg_id is not None:
-                    state.set_report(chat_id, msg_id)
+                _replace_report(api, state, chat_id, text, clock)
             except TelegramError as err:
                 failed.add(chat_id)
                 log.warning(
@@ -300,11 +314,7 @@ def _broadcast(
         text = f"⚪ recording ended: @{prev_user}"
         for chat_id in chats:
             try:
-                msg_id = _send_and_track(
-                    api, state, chat_id, text, clock
-                )
-                if msg_id is not None:
-                    state.set_report(chat_id, msg_id)
+                _replace_report(api, state, chat_id, text, clock)
             except TelegramError as err:
                 failed.add(chat_id)
                 log.warning(

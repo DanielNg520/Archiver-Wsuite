@@ -28,9 +28,12 @@ list that is NEVER polled — it just keeps alias-bearing accounts on hand for
 from __future__ import annotations
 
 import argparse
+import contextlib
+import faulthandler
 import logging
 import os
 import shutil
+import signal
 import subprocess
 import sys
 import time
@@ -50,6 +53,9 @@ from . import ui, watch
 from .config import CONFIG_TOML, RecorderConfig
 
 log = logging.getLogger(__name__)
+
+_UNLOAD_TIMEOUT_S = 120.0
+_HANDOFF_TIMEOUT_S = 600.0
 
 
 def cmd_stats(args: argparse.Namespace) -> int:
@@ -200,6 +206,29 @@ def cmd_start(args: argparse.Namespace) -> int:
 
 # ── record (one-shot manual mode) ──────────────────────────────────────────
 
+def _acquire_recorder_lock(lock: "InstanceLock", timeout_s: float, poll_s: float = 0.5) -> int | None:
+    """Acquire the recorder InstanceLock within timeout_s, returning None on success or holder PID on timeout."""
+    from core import InstanceAlreadyRunning
+
+    deadline = time.monotonic() + timeout_s
+    logged = False
+    while True:
+        try:
+            lock.__enter__()
+            return None
+        except InstanceAlreadyRunning:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return lock.holder_pid() or -1
+            if not logged:
+                log.info(
+                    "waiting for the previous recorder (pid %s) to finish its files",
+                    lock.holder_pid(),
+                )
+                logged = True
+            time.sleep(min(poll_s, remaining))
+
+
 def cmd_record(args: argparse.Namespace) -> int:
     """Manual one-shot: check whether one username is live and, if so, record
     that stream to the end, then exit. No listening loop, no priority list —
@@ -214,35 +243,31 @@ def cmd_record(args: argparse.Namespace) -> int:
     # A running recorder owns the TikTok lockfile; a second one would stomp it
     # (the lock is a soft signal file, not a mutex) and could double-record.
     # Manual mode is for ad-hoc grabs when the service isn't running.
+    from core import InstanceLock
+
+    instance_lock = InstanceLock("recorder")
     pid_path = _pid_path(config)
     if _recorder_running(pid_path):
         log.info("a recorder is already running (pid file %s). Stopping it automatically to allow manual record...", pid_path)
         ops_bin = _resolve_ops_bin()
         if ops_bin:
             try:
-                subprocess.run([ops_bin, "unload", "recorder"])
-            except OSError as e:
+                subprocess.run([ops_bin, "unload", "recorder"], timeout=_UNLOAD_TIMEOUT_S)
+            except (OSError, subprocess.TimeoutExpired) as e:
                 log.warning("could not run ops unload recorder: %s", e)
         else:
             try:
                 pid = int(pid_path.read_text().strip())
-                from . import _procgroup
                 _procgroup.terminate_pid(pid)
             except Exception as e:
                 log.warning("could not terminate pid: %s", e)
-        
-        import time
-        for _ in range(100):
-            if not _recorder_running(pid_path):
-                break
-            time.sleep(0.1)
-        else:
-            log.error("recorder did not stop in time")
-            if not args.no_reload:
-                _reload_recorder_service()
-            return 1
 
-    from core import InstanceLock
+    holder = _acquire_recorder_lock(instance_lock, _HANDOFF_TIMEOUT_S)
+    if holder is not None:
+        log.error("previous recorder (pid %s) did not finish within %.0fs", holder, _HANDOFF_TIMEOUT_S)
+        if not args.no_reload:
+            _reload_recorder_service()
+        return 1
     from core import paths as _paths
     from .capture import StreamCapture
     from .enqueue import EnqueueClient
@@ -261,7 +286,8 @@ def cmd_record(args: argparse.Namespace) -> int:
             return False
         return not args.no_reload
 
-    with InstanceLock("recorder"):
+    with contextlib.ExitStack() as _held:
+        _held.callback(instance_lock.__exit__, None, None, None)
         pid_path.parent.mkdir(parents=True, exist_ok=True)
         pid_path.write_text(str(os.getpid()))
 
@@ -773,6 +799,8 @@ _DISPATCH = {
 def main(argv: list[str] | None = None) -> int:
     args = _build_parser().parse_args(argv)
     _setup_logging(args.verbose)
+    if hasattr(signal, "SIGUSR1"):
+        faulthandler.register(signal.SIGUSR1, all_threads=True)
     sub = getattr(args, "config_command", None)
     handler = _DISPATCH.get((args.command, sub))
     if handler is None:
