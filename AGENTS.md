@@ -143,7 +143,6 @@ Single agent doc for this repo. Read first. Traps: `CLAUDE.md`. Architecture: `R
 ### [Per-platform-loop-lanes-adr.md](Per-platform-loop-lanes-adr.md) - Accepted; Live
 - **Seam:** splitter edits are imported lazily from the sibling checkout; a process that already split keeps old code until restarted.
 - **Watch:** First live user add should log `Users added (...); restarting archiver service`, then start cleanly; verified only by selftest and temporary systemd unit.
-- **Watch:** X run started 2026-12-04 07:04 (after roster-reload fix) must pass retired accounts without `session appears dead` or circuit trip; check `archiver.out.log`.
 - **Seam:** Single mode passes no `quiet_cb`, so `ops health` renders a quiet pause as `scanning <p>/@<user>` with no quiet hint.
 - **Seam:** IG stories lane (`run_stories`) has no quiet check; harmless while sweeper is off, revisit if re-enabled.
 - **Seam:** In `single` mode with `ARCHIVER_MAX_CONCURRENT_PLATFORMS>0`, quiet sleep holds the platform semaphore (default 0 and `lanes` unaffected).
@@ -152,9 +151,7 @@ Single agent doc for this repo. Read first. Traps: `CLAUDE.md`. Architecture: `R
 Last audit: 2026-12-04 wrap-up (audited through `d065a4e`; 0 new findings).
 
 - Telethon-internal auto-reconnect re-sends the pending ping, so only the manual `_force_reconnect` path needed the `_ping` reset (source read, Telethon 1.45).
-- Watch: `reconnected after stall` must NOT be followed by `Automatic reconnection failed` 60s later; bad pattern not seen.
 - 2026-11-28 07:01 failure, reconnect, successful retry is the healthy order.
-- Watch: first video upload over 60s after a reconnect must complete; if `Automatic reconnection failed` returns 60s after `reconnected`, F9 is not closed.
 - Watch: `_drain_with_stop_grace` and live `retry_after` backoff not yet seen live; shutdown disconnect logs: grep `disconnect timed out after` in `dispatcher.out.log`.
 
 ### ARC bot (P1 live 2026-10-14, P2 live 2026-10-15 in 5aaa19a)
