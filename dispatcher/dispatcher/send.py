@@ -942,7 +942,10 @@ class TelethonSendStrategy(SendStrategy):
 
         MINIMAL RECIPE — and it has to be. The uploaded document is built with
         ONLY get_attributes(path, supports_streaming=True) (the _upload_document
-        defaults: attributes=None, thumb=None). Attaching an explicit
+        defaults: attributes=None, thumb=None). Each item carries
+        nosound_video=True — a flag on InputMediaUploadedDocument, not an
+        attribute — as Telethon's native album does, because a silent video
+        otherwise becomes an ungroupable GIF. Attaching an explicit
         DocumentAttributeVideo, a poster thumb, or a DocumentAttributeFilename to
         the to-be-grouped item makes Telegram reject the group with
         MediaInvalid/MediaEmpty (verified live — this is the real grain of truth
@@ -975,22 +978,15 @@ class TelethonSendStrategy(SendStrategy):
             except Exception:
                 return (text or ""), None
 
-        # Passive evidence for WHY the group call intermittently rejects: if
-        # stale materialized references are the cause, rejected albums should
-        # skew toward long first-upload → SendMultiMedia gaps. Reset per
-        # attempt (a retry re-uploads from scratch, fresh references).
-        timing = {"first_upload": None, "group_call": None}
-
         async def _do():
-            timing["first_upload"] = time.monotonic()
-            timing["group_call"] = None
             media = []
             for i, fp in enumerate(file_paths):
                 uploaded = await self._upload_document(
                     fp, attributes=None, thumb_path=None,
                     supports_streaming=True, force_document=False,
                     progress_cb=self._progress_cb(
-                        fp, batch_pos=i + 1, batch_total=n))
+                        fp, batch_pos=i + 1, batch_total=n),
+                    nosound_video=True)
 
                 # Materialize: Telegram registers the uploaded bytes as a
                 # server-side Document (re-deriving its own attributes + poster,
@@ -1007,7 +1003,6 @@ class TelethonSendStrategy(SendStrategy):
                     media=input_media, message=msg, entities=entities,
                     random_id=helpers.generate_random_long()))
 
-            timing["group_call"] = time.monotonic()
             await client(functions.messages.SendMultiMediaRequest(
                 peer, multi_media=media,
                 reply_to=(tg_types.InputReplyToMessage(topic_id)
@@ -1018,13 +1013,6 @@ class TelethonSendStrategy(SendStrategy):
                 _do, what=f"album[{n}] {Path(file_paths[0]).name}… (fast)",
                 payload_bytes=self._payload_bytes(file_paths),
             )
-            if result.media_empty and timing["first_upload"] is not None:
-                gap = ((timing["group_call"] or time.monotonic())
-                       - timing["first_upload"])
-                log.warning(
-                    "fast album rejected: %.1fs from first upload to group "
-                    "call (%d items) — reference-staleness evidence", gap, n,
-                )
             return result
         finally:
             self._progress_done()
@@ -1216,6 +1204,7 @@ class TelethonSendStrategy(SendStrategy):
     async def _upload_document(
         self, send_path: str, *, attributes, thumb_path: str | None,
         supports_streaming: bool, force_document: bool, progress_cb,
+        nosound_video: bool | None = None,
     ):
         """Upload one file via the parallel multi-connection uploader and wrap
         it as an InputMediaUploadedDocument ready for send_file.
@@ -1278,6 +1267,9 @@ class TelethonSendStrategy(SendStrategy):
                     a.file_name = display
         return tg_types.InputMediaUploadedDocument(
             file=handle, mime_type=mime, attributes=attrs, thumb=thumb_handle,
+            nosound_video=(nosound_video
+                           if mime is not None and mime.startswith("video/")
+                           else None),
         )
 
     async def _send_with_retries(

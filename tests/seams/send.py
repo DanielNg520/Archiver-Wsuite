@@ -239,6 +239,9 @@ def test_send_streamable_net_seam(tmp: Path) -> None:
                 return a.file_name
         return None
 
+    def media_nosound(m):                   # nosound_video flag on uploaded media
+        return getattr(m, "nosound_video", None)
+
     def is_document(m) -> bool:             # a document has NO video attribute
         attrs = getattr(m, "attributes", None) or []
         return not any(isinstance(a, tg_types.DocumentAttributeVideo)
@@ -324,6 +327,79 @@ def test_send_streamable_net_seam(tmp: Path) -> None:
         progress_cb=None))
     ok(media_name(album_item) == "show.mp4",
        "album item (attributes=None) also gets the clean name — no .tgprep leak")
+
+    # (g) ALBUM/VIDEO grouping: the fast album path uploads each item with
+    # nosound_video=True so a silent clip materializes as a video (not a GIF),
+    # which Telegram otherwise refuses to group. The flag is gated to video mime
+    # types inside _upload_document — single sends (d) and non-video files keep
+    # it unset (None), leaving single silent videos as GIFs by owner decision.
+    album_item_ns = asyncio.run(strategy._upload_document(
+        str(tagged), attributes=None, thumb_path=None,
+        supports_streaming=True, force_document=False,
+        progress_cb=None, nosound_video=True))
+    ok(media_nosound(album_item_ns) is True,
+       "album item requested with nosound_video=True carries the flag")
+    ok(media_nosound(album_item) is None,
+       "default album item (no kwarg) leaves nosound_video unset")
+    ok(media_nosound(cap4.sent[0]) is None,
+       "single send never sets nosound_video (silent videos stay GIFs)")
+    txt = tmp / "u" / "note.txt"
+    txt.write_text("x", encoding="utf-8")
+    txt_item = asyncio.run(strategy._upload_document(
+        str(txt), attributes=None, thumb_path=None,
+        supports_streaming=False, force_document=False,
+        progress_cb=None, nosound_video=True))
+    ok(media_nosound(txt_item) is None,
+       "nosound_video is gated to video mime (ignored for non-video)")
+
+    # (h) The fast album path must pass nosound_video=True to _upload_document
+    # per item — (g) proves the flag survives _upload_document, not that the
+    # album passes it. Drive the real _send_video_album_fast with fakes.
+    import dispatcher.send as _ds
+    from types import SimpleNamespace
+    from telethon.tl import functions as tg_functions
+
+    calls: list[dict] = []
+    sentinel = object()
+    orig_upload = strategy._upload_document
+
+    async def _fake_upload(fp, **kw):
+        calls.append(kw)
+        return sentinel
+
+    strategy._upload_document = _fake_upload
+
+    requests: list = []
+
+    class _AlbumClient:
+        parse_mode = None
+        async def __call__(self, request):
+            requests.append(request)
+            return SimpleNamespace(document=object())
+        async def _parse_message_text(self, text, mode):
+            return (text, None)
+        async def connect(self): ...
+        async def disconnect(self): ...
+
+    strategy._client = _AlbumClient()
+    strategy._active_client = None
+
+    orig_gim = _ds.tg_utils.get_input_media
+    _ds.tg_utils.get_input_media = lambda *a, **k: tg_types.InputMediaEmpty()
+    try:
+        res_h = asyncio.run(strategy._send_video_album_fast(
+            "p", [str(tagged), str(mp4b)], ["cap", None]))
+    finally:
+        _ds.tg_utils.get_input_media = orig_gim
+        strategy._upload_document = orig_upload
+
+    ok(res_h.ok, "fast album send succeeded with fakes")
+    ok(len(calls) == 2, "fast album uploads once per item")
+    ok(all(c.get("nosound_video") is True for c in calls),
+       "fast album passes nosound_video=True on every item")
+    ok(sum(isinstance(r, tg_functions.messages.SendMultiMediaRequest)
+           for r in requests) == 1,
+       "fast album sends exactly one SendMultiMediaRequest")
 
 # ══════════════════════════════════════════════════════════════════════════════
 # Seam 23 — split-part albums: an oversize original split into parts shares ONE
@@ -432,9 +508,11 @@ def test_video_metadata_backend_seam(tmp: Path) -> None:
 # ══════════════════════════════════════════════════════════════════════════════
 # Seam 33 — fast video album → native list-send fallback. The fast path's group
 # call (SendMultiMedia over materialized documents) is intermittently rejected
-# with MediaInvalid even when every item is individually fine (observed live:
-# >half of platform video albums, with the per-item fallback then delivering
-# 10/10). send_album must retry the SAME batch once via the native list send —
+# with MediaInvalid even when every item is individually fine. Known cause:
+# silent videos materializing as GIFs, which Telegram refuses to group — fixed
+# by nosound_video=True (see the streamable-net seam (g)); this native retry
+# remains for any residual rejection. send_album must retry the SAME batch once
+# via the native list send —
 # which demonstrably groups these files — before surfacing media_empty and
 # letting the drain degroup the album into singles. Every other outcome of the
 # fast path (success, flood-wait, real errors) must pass through untouched.

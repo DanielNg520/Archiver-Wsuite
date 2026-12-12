@@ -68,6 +68,7 @@ Single agent doc for this repo. Read first. Traps: `CLAUDE.md`. Architecture: `R
 - Recorder CLI processes dump all thread stacks to stderr on `SIGUSR1` (`faulthandler`). Trap: a process started before 2026-12-04 dies on SIGUSR1.
 - Dispatcher whole-batch failures always set `retry_after` (`stall_backoff_s`, 300s); schema v5 `items.retry_after` gates `claim_next`/`claim_batch`.
 - Dispatcher wedged on one upload with Telegram route loss: `ops restart dispatcher` is the known unstick.
+- `fast_upload` retries a part 3 times on `_RETRYABLE_ERRORS`, reconnect included; any other error restarts the whole file on the serial uploader.
 - Stale `tiktok.lock` with service down: `ops restart recorder`; if still held and its pid is dead, remove it (`ops/RUNBOOK.md`).
 - `ops.health` `@_memo` wrappers accept positional args only: `drain_eta_fields(60)`, not `window_minutes=60`.
 - Archiver needs `curl-cffi>=0.16.0` (libcurl 8.21.0): 0.14.0's libcurl 8.15.0 UAF (CVE-2026-10536) SIGABRTed `archiver loop` ~100 times in `curl_easy_reset`.
@@ -88,6 +89,9 @@ Single agent doc for this repo. Read first. Traps: `CLAUDE.md`. Architecture: `R
 - [ ] Split candidates on size: `archiver/archiver/cli.py`, `dispatcher/dispatcher/send.py`; only if touched again.
 
 ## Decisions
+
+- Single silent videos stay Telegram GIFs; only album items get `nosound_video=True` (owner, 2026-12-11).
+- No `fast_upload` sender pool: setup is about 1.4s per file over 10 MiB, about 29 min/month, not worth it (owner, 2026-12-11).
 
 - Recorder falls back to `~/.recorder/<user>/` when StoragEDGE is absent (owner, 2026-10-09).
 - Delete `core.notify`/`notify_outbox` and the recorder `queue_event`; `ops bot` is the only start/end notifier (owner, 2026-10-11; moved from Ops Center 2026-10-14).
@@ -139,6 +143,8 @@ Single agent doc for this repo. Read first. Traps: `CLAUDE.md`. Architecture: `R
 - Docs: `README.md`, `DESIGN.md`, `USER-GUIDE.md`, `AUTOMATION.md`, `ops/RUNBOOK.md`, per-package `README.md`, `CLAUDE.md`, `Instagram-keep-alive-adr.md`, `Instagram-hybrid-playwright-adr.md`, `Daily-archiver-update-adr.md`, `Per-platform-loop-lanes-adr.md`.
 
 ## Carryover
+
+- **Watch:** fast-album `media rejected by destination (album` should drop near zero (was 19/21 for albums with silent videos); residual rejections still retry natively.
 
 ### [Per-platform-loop-lanes-adr.md](Per-platform-loop-lanes-adr.md) - Accepted; Live
 - **Seam:** splitter edits are imported lazily from the sibling checkout; a process that already split keeps old code until restarted.
