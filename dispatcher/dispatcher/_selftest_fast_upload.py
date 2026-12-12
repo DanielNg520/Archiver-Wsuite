@@ -291,6 +291,149 @@ def test_part_retry_persistent(tmp: Path) -> None:
     check(attempts == 3, "failed part was attempted exactly 3 times")
 
 
+def _run_retry_case(tmp: Path, name: str, make_sender,
+                    *, size: int = 11 * 1024 * 1024 + 777):
+    """Shared driver for the retry-path regression tests: patches
+    _connect_sender (with ``make_sender``, which receives the created list and
+    returns the sender) and asyncio.sleep on fast_upload, runs upload_file, and
+    restores both in a finally clause."""
+    data = _make_file(tmp / name, size)
+    client = _FakeClient()
+    senders: list[_FakeSender] = []
+
+    orig_connect = fast_upload._connect_sender
+    orig_sleep = fast_upload.asyncio.sleep
+
+    async def _fake_connect(_client, *, connect_timeout=None, retries=None):
+        return make_sender(senders)
+
+    async def _instant_sleep(*_a, **_kw):
+        pass
+
+    fast_upload._connect_sender = _fake_connect
+    fast_upload.asyncio.sleep = _instant_sleep
+    try:
+        handle = asyncio.run(fast_upload.upload_file(
+            client, tmp / name, connections=4))
+    finally:
+        fast_upload._connect_sender = orig_connect
+        fast_upload.asyncio.sleep = orig_sleep
+    return client, senders, handle, data
+
+
+def _check_parallel_success(client, senders, handle, data) -> None:
+    """Shared assertions for a fast-path upload that must have succeeded."""
+    size = len(data)
+    check(not client.serial_calls, "the serial uploader was NOT used")
+    check(isinstance(handle, types.InputFileBig),
+          "returns an InputFileBig handle")
+    expected = (size + fast_upload.PART_SIZE - 1) // fast_upload.PART_SIZE
+    all_parts = [p for s in senders for p in s.parts]
+    indices = sorted(i for i, _ in all_parts)
+    check(indices == list(range(expected)),
+          "every part index sent exactly once")
+    check(_reassemble(senders) == data,
+          "reassembled bytes are identical to the source file")
+
+
+def test_part_retry_incomplete_read(tmp: Path) -> None:
+    print("\n── IncompleteReadError on one part → retried, succeeds ──")
+    failed: list[bool] = [False]
+
+    class _Sender(_FakeSender):
+        async def send(self, req):
+            if req.file_part == 2 and not failed[0]:
+                failed[0] = True
+                raise asyncio.IncompleteReadError(b"", 8)
+            return await super().send(req)
+
+    def _make(senders: list[_FakeSender]) -> _FakeSender:
+        s = _Sender()
+        senders.append(s)
+        return s
+
+    client, senders, handle, data = _run_retry_case(
+        tmp, "incomplete.bin", _make)
+    check(failed[0], "IncompleteReadError was triggered")
+    _check_parallel_success(client, senders, handle, data)
+
+
+def test_part_retry_server_error(tmp: Path) -> None:
+    print("\n── telethon ServerError on one part → retried, succeeds ──")
+    from telethon.errors import ServerError
+    failed: list[bool] = [False]
+
+    class _Sender(_FakeSender):
+        async def send(self, req):
+            if req.file_part == 2 and not failed[0]:
+                failed[0] = True
+                raise ServerError(request=None, message="No workers running")
+            return await super().send(req)
+
+    def _make(senders: list[_FakeSender]) -> _FakeSender:
+        s = _Sender()
+        senders.append(s)
+        return s
+
+    client, senders, handle, data = _run_retry_case(
+        tmp, "servererror.bin", _make)
+    check(failed[0], "ServerError was triggered")
+    _check_parallel_success(client, senders, handle, data)
+
+
+def test_part_retry_reconnect_failure(tmp: Path) -> None:
+    print("\n── reconnect fails once during retry → next reconnect succeeds ──")
+    failed: list[bool] = [False]
+    initial_senders = 4                        # connections=4
+    connect_calls: list[int] = [0]
+
+    class _Sender(_FakeSender):
+        async def send(self, req):
+            if req.file_part == 2 and not failed[0]:
+                failed[0] = True
+                raise ConnectionError("simulated transient failure")
+            return await super().send(req)
+
+    def _make(senders: list[_FakeSender]) -> _FakeSender:
+        connect_calls[0] += 1
+        # The first initial_senders connects build the workers; the next one is
+        # the FIRST reconnect (after the part failure) and must fail once.
+        if connect_calls[0] == initial_senders + 1:
+            raise ConnectionError("simulated reconnect failure")
+        s = _Sender()
+        senders.append(s)
+        return s
+
+    client, senders, handle, data = _run_retry_case(
+        tmp, "reconnect.bin", _make)
+    check(failed[0], "transient ConnectionError was triggered")
+    _check_parallel_success(client, senders, handle, data)
+
+
+def test_non_retryable_rpc_falls_back(tmp: Path) -> None:
+    print("\n── non-retryable RPC error → serial fallback ──")
+    from telethon.errors import RPCError
+    failed: list[bool] = [False]
+
+    class _Sender(_FakeSender):
+        async def send(self, req):
+            if req.file_part == 2 and not failed[0]:
+                failed[0] = True
+                raise RPCError(request=None, message="X")
+            return await super().send(req)
+
+    def _make(senders: list[_FakeSender]) -> _FakeSender:
+        s = _Sender()
+        senders.append(s)
+        return s
+
+    client, senders, handle, data = _run_retry_case(
+        tmp, "rpcerror.bin", _make)
+    check(failed[0], "non-retryable RPCError was triggered")
+    check(client.serial_calls,
+          "parallel failure falls back to the serial uploader")
+
+
 def test_part_retry_hung_disconnect(tmp: Path) -> None:
     print("\n── hung disconnect on retry → timeout drops sender, succeeds ──")
     size = 11 * 1024 * 1024 + 777
@@ -367,6 +510,10 @@ def main() -> int:
         test_part_retry_transient(tmp)
         test_part_retry_persistent(tmp)
         test_part_retry_hung_disconnect(tmp)
+        test_part_retry_incomplete_read(tmp)
+        test_part_retry_server_error(tmp)
+        test_part_retry_reconnect_failure(tmp)
+        test_non_retryable_rpc_falls_back(tmp)
     print(f"\nALL PASS ({_checks} checks)")
     return 0
 

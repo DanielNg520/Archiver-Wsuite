@@ -39,6 +39,7 @@ from pathlib import Path
 from typing import Any, Awaitable, Callable
 
 from telethon import helpers
+from telethon.errors import ServerError
 from telethon.network import MTProtoSender
 from telethon.tl import functions, types
 
@@ -49,6 +50,13 @@ _BIG_THRESHOLD = 10 * 1024 * 1024      # >10 MiB ⇒ SaveBigFilePart (no md5)
 MAX_CONNECTIONS = 8                    # diminishing returns / politeness past this
 _DISCONNECT_TIMEOUT_S = 5.0            # bound on dropping a broken per-part
                                        # sender; dead link must not stall retry
+_RETRYABLE_ERRORS = (
+    ConnectionError,
+    OSError,
+    asyncio.TimeoutError,
+    asyncio.IncompleteReadError,
+    ServerError,
+)
 
 ProgressCb = Callable[[int, int], Any]
 
@@ -182,6 +190,14 @@ async def _parallel_upload(
             index, chunk = item
             for attempt in range(1, max_attempts + 1):
                 try:
+                    if attempt > 1:
+                        await asyncio.sleep(1.0 if attempt == 2 else 2.0)
+                        sender = await _connect_sender(
+                            client,
+                            connect_timeout=connect_timeout,
+                            retries=retries,
+                        )
+                        stack.push_async_callback(sender.disconnect)
                     ok = await sender.send(
                         functions.upload.SaveBigFilePartRequest(
                             file_id, index, part_count, chunk
@@ -194,7 +210,7 @@ async def _parallel_upload(
                     break
                 except asyncio.CancelledError:
                     raise
-                except (ConnectionError, OSError, asyncio.TimeoutError) as e:
+                except _RETRYABLE_ERRORS as e:
                     if attempt == max_attempts:
                         raise
                     log.warning(
@@ -210,13 +226,6 @@ async def _parallel_upload(
                         )
                     except Exception:
                         pass
-                    await asyncio.sleep(1.0 if attempt == 1 else 2.0)
-                    sender = await _connect_sender(
-                        client,
-                        connect_timeout=connect_timeout,
-                        retries=retries,
-                    )
-                    stack.push_async_callback(sender.disconnect)
             sent_bytes += len(chunk)
             if progress_callback is not None:
                 res = progress_callback(sent_bytes, size)
