@@ -34,6 +34,7 @@ def probe_json(
     *,
     show_entries: str,
     select_streams: str | None = None,
+    skip_frame: str | None = None,
     timeout: float = DEFAULT_TIMEOUT_S,
 ) -> dict | None:
     """Run `ffprobe -show_entries <show_entries> -of json` on `path` and return
@@ -41,12 +42,15 @@ def probe_json(
     exit, unreadable output).
 
     select_streams maps to ffprobe's `-select_streams` (e.g. "v:0" for the first
-    video stream). Callers pass exactly the entries they need so the probe stays
-    cheap.
+    video stream). skip_frame maps to ffprobe's `-skip_frame` (e.g. "nokey" to
+    decode only keyframes). Callers pass exactly the entries they need so the
+    probe stays cheap.
     """
     cmd = ["ffprobe", "-v", "error"]
     if select_streams is not None:
         cmd += ["-select_streams", select_streams]
+    if skip_frame is not None:
+        cmd += ["-skip_frame", skip_frame]
     cmd += ["-show_entries", show_entries, "-of", "json", str(path)]
     try:
         out = subprocess.run(cmd, capture_output=True, timeout=timeout)

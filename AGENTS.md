@@ -3,6 +3,9 @@
 Single agent doc for this repo. Read first. Traps: `CLAUDE.md`. Architecture: `README.md`. Code map: `DESIGN.md`.
 
 ## Findings
+- F40 [high · 2 · 2026-12-21→2026-12-21] `media_prep._size_groups`: trailing post-jump scrap (ptr.k04_1797449127, ~0.4s, no audio) joins last group; step cut yields audio-only part, stream-count gate fails (verified).
+- F41 [medium · 1 · 2026-12-21→2026-12-21] `media_prep.prepare`: cut plan needs `split_seconds` and a streamable source; size-only splits, `split_minutes=0` and CLI fallback still emit one-size duet parts (verified).
+- F42 [medium · 1 · 2026-12-21→2026-12-21] `media_prep.prepare` non-streamable branch: replans on the converted file but never sets `duration_split`; short duet conversions stay unsplit (verified).
 - F39 [medium · 2 · 2026-12-04→2026-12-04] `recorder record` (bot `/record`): hung hours after `InstanceLock`, before `tiktok.lock`; cause unknown (verified). Next time: `kill -USR1 <pid>`, read `~/.local/log/record/<handle>.log`.
 
 ## Commands
@@ -83,6 +86,11 @@ Single agent doc for this repo. Read first. Traps: `CLAUDE.md`. Architecture: `R
 - Split failures and backoff refusals set `PrepResult.retry_later`; orphaned ingest never memoizes those, so the backoff alone decides the retry.
 - A missing AutoSplitter records no backoff; `.backoff` files 7 days past `until` are pruned on the next split failure.
 - Failed-split cleanup removes only parts with the source's extension.
+- Cut plan (`_plan_cuts`): `_keyframes` scan, `_size_groups`, `_cut_times` give midpoint cuts at size switches or jumps over 30s, plus `split_seconds` steps inside groups.
+- A single-keyframe size run counts as a switch blip and merges; a genuine one-keyframe duet is indistinguishable.
+- Trap: the segment muxer measures cut times from the file's first timestamp, not raw pts, hence midpoint cuts; gaps under two keyframe intervals tolerate little offset (unverified).
+- Trap: a plan of `[]` clears `duration_split`, so a file barely over `split_seconds` with one size group passes whole.
+- Seam: an old splitter without `cut_times` raises TypeError; `_split_in_process` treats it as a split failure and records backoff.
 
 ## Known tech debt
 
@@ -127,6 +135,7 @@ Single agent doc for this repo. Read first. Traps: `CLAUDE.md`. Architecture: `R
 - Archiver stack is Fedora-only: Mac repo copies, config dirs and Gemini project state deleted; Fedora is the sole deployment (owner, 2026-10-14).
 - Recorder split mode splits by duration (`split_minutes`, default 15, `0` = off; code `split_seconds`) into ordered album parts regardless of size (owner, 2026-11-21).
 - Live recorder `split_minutes = 20` in `$CONFIG/recorder/config.toml`; code default stays 15 (owner, 2026-11-21).
+- Duet segments (resolution change) go to separate files from the solo stream, each part marked duet or solo (owner, 2026-12-21).
 - Loop lanes, X fixes, quiet window and bot-detection protocol: decisions live in [Per-platform-loop-lanes-adr.md](Per-platform-loop-lanes-adr.md).
 - X priority re-injection every 4h only: live `.env` `ARCHIVER_PRIORITY_REINJECT_S=14400`, `ARCHIVER_PRIORITY_REINJECT_USERS=0`; code defaults unchanged (owner, 2026-11-28).
 
@@ -144,6 +153,14 @@ Single agent doc for this repo. Read first. Traps: `CLAUDE.md`. Architecture: `R
 
 ## Carryover
 
+### Duet/solo cut plan (F40-F42)
+- Step 1 remaining: fix trailing scrap (after owner answer); fix F41, F42; add `_size_groups` test for the trailing post-jump case.
+- Re-run real check on ptr.k04_1797449127; `ops restart` workers only after `ops health` shows no live recording.
+- Then the queued ptr.k04 files upload.
+- Step 2: duet/solo caption marking via ingest `caption_for` plus per-item album captions in dispatcher `send.py`.
+- Ask owner: trailing post-jump scrap with no audio: drop it (needs splitter end-trim plus packet-gate change) or accept a part with fewer streams?
+- Ask owner: merge duet/solo groups shorter than ~30s (flapping layouts give 10-30s parts) or keep tiny parts?
+
 - **Watch:** fast-album `media rejected by destination (album` should drop near zero (was 19/21 for albums with silent videos); residual rejections still retry natively.
 
 ### [Per-platform-loop-lanes-adr.md](Per-platform-loop-lanes-adr.md) - Accepted; Live
@@ -154,7 +171,7 @@ Single agent doc for this repo. Read first. Traps: `CLAUDE.md`. Architecture: `R
 - **Seam:** In `single` mode with `ARCHIVER_MAX_CONCURRENT_PLATFORMS>0`, quiet sleep holds the platform semaphore (default 0 and `lanes` unaffected).
 - **Seam:** `maybe_refresh_instagram_cookies` runs each Instagram lane tick (hourly), rolling `should_refresh_cookies` more often in the 12-48h window (skipped in hybrid mode, live default).
 
-Last audit: 2026-12-04 wrap-up (audited through `d065a4e`; 0 new findings).
+Last audit: 2026-12-21 wrap-up (audited through `9c4bed3` plus duet cut-plan work; 3 new findings).
 
 - Telethon-internal auto-reconnect re-sends the pending ping, so only the manual `_force_reconnect` path needed the `_ping` reset (source read, Telethon 1.45).
 - 2026-11-28 07:01 failure, reconnect, successful retry is the healthy order.

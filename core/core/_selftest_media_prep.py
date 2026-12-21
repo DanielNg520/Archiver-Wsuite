@@ -806,6 +806,84 @@ def test_recover_oversize_skips_backoff(tmp: Path) -> None:
     check(tried == [nxt], "row in backoff takes no split slot; next row is tried")
 
 
+def test_size_groups() -> None:
+    print("\n── size_groups ──")
+    S, D, B = (640, 1280), (720, 1280), (544, 988)
+
+    def run(kf):
+        return [(g.start, g.last, (g.width, g.height))
+                for g in media_prep._size_groups(kf)]
+
+    check(run([(0, *S), (2, *S), (4, *D), (6, *D), (8, *S), (10, *S)])
+          == [(0, 2, S), (4, 6, D), (8, 10, S)], "alternating sizes")
+    check(run([(0, *S), (2, *S), (3, *B), (200, *D), (202, *D)])
+          == [(0, 3, S), (200, 202, D)], "blip then jump")
+    check(run([(0, *S), (2, *S), (200, *B), (202, *D), (204, *D)])
+          == [(0, 2, S), (200, 204, D)], "jump then blip")
+    check(run([(0, *B), (2, *S), (4, *S)])
+          == [(0, 4, S)], "leading blip")
+    check(run([(0, *S), (2, *S), (4, *B)])
+          == [(0, 4, S)], "trailing blip")
+    check(run([(0, *S), (2, *S), (3, *B), (4, *S), (6, *S)])
+          == [(0, 6, S)], "blip between same sizes")
+    check(run([(0, *S), (2, *S), (100, *S), (102, *S)])
+          == [(0, 2, S), (100, 102, S)], "jump inside a same-size run")
+    check(run([(0, *S)]) == [(0, 0, S)], "single keyframe")
+    check(run([]) == [], "empty")
+
+
+def test_cut_times() -> None:
+    print("\n── cut_times ──")
+    S, D = (640, 1280), (720, 1280)
+
+    def grp(start, last, size):
+        return media_prep._SizeGroup(start, last, size[0], size[1])
+
+    check(media_prep._cut_times([grp(0, 100, S)], 30) == [30, 60, 90],
+          "single group step cuts")
+    check(media_prep._cut_times([grp(0, 2, S), grp(4, 6, D)], 0) == [3.0],
+          "step 0 gives midpoint switch cut only")
+    check(media_prep._cut_times([grp(0, 25, S), grp(30, 50, D)], 10)
+          == [10, 20, 27.5, 40], "step cuts with midpoint switch cut")
+    check(media_prep._cut_times([], 10) == [], "no groups")
+
+
+def test_duet_split(tmp: Path) -> None:
+    print("\n── duet split on size change ──")
+    if media_prep._load_run_split() is None:
+        print("  skip: AutoSplitter unavailable")
+        return
+    a_flv = tmp / "duet_a.flv"
+    b_flv = tmp / "duet_b.flv"
+    joined_flv = tmp / "duet_joined.flv"
+    joined_mp4 = tmp / "duet_joined.mp4"
+    list_txt = tmp / "duet_list.txt"
+    _ffmpeg(["-f", "lavfi", "-i", "testsrc=size=240x160:rate=10:duration=4",
+             "-f", "lavfi", "-i", "sine=frequency=440:duration=4",
+             "-c:v", "libx264", "-g", "10", "-pix_fmt", "yuv420p",
+             "-c:a", "aac", str(a_flv)])
+    _ffmpeg(["-f", "lavfi", "-i", "testsrc=size=320x160:rate=10:duration=4",
+             "-f", "lavfi", "-i", "sine=frequency=660:duration=4",
+             "-c:v", "libx264", "-g", "10", "-pix_fmt", "yuv420p",
+             "-c:a", "aac", str(b_flv)])
+    list_txt.write_text(f"file '{a_flv}'\nfile '{b_flv}'\n")
+    _ffmpeg(["-f", "concat", "-safe", "0", "-i", str(list_txt),
+             "-c", "copy", str(joined_flv)])
+    _ffmpeg(["-i", str(joined_flv), "-c", "copy",
+             "-movflags", "+faststart", str(joined_mp4)])
+    res = media_prep.prepare(joined_mp4, split_seconds=600)
+    check(res.ok, "duet prepare succeeded")
+    check(res.transformed, "duet prepare transformed")
+    check(res.individual, "duet prepare individual")
+    check(len(res.outputs) == 2, "duet split produced two outputs")
+    w1 = {w for _, w, _ in (media_prep._keyframes(res.outputs[0]) or [])}
+    w2 = {w for _, w, _ in (media_prep._keyframes(res.outputs[1]) or [])}
+    check(w1 == {240}, "first output keyframes are all 240 wide")
+    check(w2 == {320}, "second output keyframes are all 320 wide")
+    for p in res.outputs:
+        p.unlink(missing_ok=True)
+
+
 def main() -> None:
     print("media_prep self-test")
     with tempfile.TemporaryDirectory() as d:
@@ -813,6 +891,7 @@ def main() -> None:
         test_decisions(tmp)
         test_split(tmp)
         test_split_seconds(tmp)
+        test_duet_split(tmp)
         test_split_via_cli(tmp)
         test_ingest_folder(tmp)
         test_delete_after_split_off(tmp)
@@ -827,6 +906,8 @@ def main() -> None:
         test_split_backoff_env_and_prune(tmp)
         test_recover_oversize_skips_backoff(tmp)
     test_clean_upload_name()
+    test_size_groups()
+    test_cut_times()
     test_split_seconds_from_minutes()
     print(f"\nALL PASS ({_checks} checks)")
 

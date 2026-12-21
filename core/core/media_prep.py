@@ -599,21 +599,167 @@ def _cleanup_split_debris(src: Path) -> None:
     _unlink(src.parent / f".{src.stem}_segments.txt")
 
 
-def _split(src: Path, chunk_bytes: int | None = None) -> list[Path] | None:
+_KEYFRAME_SCAN_TIMEOUT_S = 600  # ffprobe keyframe scan timeout; a 4 h file scans in ~10 s
+_KEYFRAME_JUMP_S = 30.0  # a keyframe this much later than the previous one starts a new group
+_MIN_TAIL_FRACTION = 0.05  # no duration cut closer than step_s * this to a group's end
+
+
+def _keyframes(path: Path) -> list[tuple[float, int, int]] | None:
+    """(pts_seconds, width, height) for each keyframe of the first video stream,
+    in ffprobe's order. None if the probe fails or finds no usable keyframes."""
+    data = ffprobe.probe_json(
+        path,
+        show_entries="frame=pts_time,width,height",
+        select_streams="v:0",
+        skip_frame="nokey",
+        timeout=_KEYFRAME_SCAN_TIMEOUT_S,
+    )
+    if not data:
+        return None
+    frames = data.get("frames")
+    if not frames:
+        return None
+    out: list[tuple[float, int, int]] = []
+    for frame in frames:
+        try:
+            pts = float(frame["pts_time"])
+            width = int(frame["width"])
+            height = int(frame["height"])
+        except (KeyError, TypeError, ValueError):
+            continue
+        out.append((pts, width, height))
+    return out or None
+
+
+@dataclass(frozen=True)
+class _SizeGroup:
+    start: float
+    last: float
+    width: int
+    height: int
+
+
+def _size_groups(keyframes: list[tuple[float, int, int]]) -> list[_SizeGroup]:
+    """Group consecutive same-size keyframes into segments, each cut at its
+    first keyframe. When there is more than one run, any run of exactly one
+    keyframe is a switch "blip": it joins the group before it, or, at the file
+    start or right after a timestamp jump, becomes the start of the group
+    after it, so a jump never lands inside a part. A timestamp jump always
+    forces a new group even when the size is unchanged."""
+    if not keyframes:
+        return []
+
+    # Runs break on a size change or a timestamp jump; each run remembers
+    # whether a jump (or the file start) precedes it.
+    runs: list[tuple[bool, list[tuple[float, int, int]]]] = []
+    prev: tuple[float, int, int] | None = None
+    for kf in keyframes:
+        jumped = prev is None or kf[0] - prev[0] > _KEYFRAME_JUMP_S
+        if runs and not jumped and kf[1:] == prev[1:]:
+            runs[-1][1].append(kf)
+        else:
+            runs.append((jumped, [kf]))
+        prev = kf
+
+    groups: list[_SizeGroup] = []
+    pending: float | None = None      # blip waiting to open the next group
+    for jumped, run in runs:
+        start, width, height = run[0]
+        last = run[-1][0]
+        joinable = bool(groups) and not jumped and pending is None
+        if len(run) == 1 and len(runs) > 1:
+            # Blip: extend the group before it; with none (file start or
+            # after a jump) it becomes the start of the group after it, so a
+            # jump never lands inside a part.
+            if joinable:
+                g = groups[-1]
+                groups[-1] = _SizeGroup(g.start, last, g.width, g.height)
+            elif pending is None:
+                pending = start
+            continue
+        if joinable and (groups[-1].width, groups[-1].height) == (width, height):
+            g = groups[-1]
+            groups[-1] = _SizeGroup(g.start, last, g.width, g.height)
+        else:
+            groups.append(_SizeGroup(start if pending is None else pending,
+                                     last, width, height))
+            pending = None
+    if pending is not None:           # only blips after the last group
+        if groups:
+            g = groups[-1]
+            groups[-1] = _SizeGroup(g.start, max(g.last, pending),
+                                    g.width, g.height)
+        else:
+            groups.append(_SizeGroup(pending, keyframes[-1][0],
+                                     keyframes[0][1], keyframes[0][2]))
+    return groups
+
+
+def _cut_times(groups: list[_SizeGroup], step_s: float) -> list[float]:
+    """Ascending cut times: the midpoint between each group's last keyframe
+    and the next group's start keyframe (the segment muxer measures cut
+    times from the file's first timestamp, not 0, so cutting at start can
+    miss the keyframe and land one late), plus periodic cuts inside each
+    group kept away from its end."""
+    if not groups:
+        return []
+    cuts: list[float] = [
+        (prev.last + g.start) / 2 for prev, g in zip(groups, groups[1:])
+    ]
+    if step_s > 0:
+        tail = step_s * _MIN_TAIL_FRACTION
+        for g in groups:
+            k = 1
+            t = g.start + step_s
+            while t < g.last - tail:
+                cuts.append(t)
+                k += 1
+                t = g.start + k * step_s
+    cuts.sort()
+    return cuts
+
+
+def _plan_cuts(src: Path, size: int, duration: float, split_seconds: float,
+               ceiling: int) -> list[float] | None:
+    """Cut plan for a recording: size/switch groups plus periodic cuts inside
+    them. Returns None when the keyframe scan fails (caller keeps the old
+    duration-split decision)."""
+    keyframes = _keyframes(src)
+    if keyframes is None:
+        return None
+    step = split_seconds
+    if duration > 0 and size > 0 and size * split_seconds / duration > ceiling:
+        step = duration * split_chunk_bytes() / size
+    groups = _size_groups(keyframes)
+    cuts = _cut_times(groups, step)
+    if len(groups) > 1:
+        log.info("media_prep: %s has %d size group(s) → %d part(s)",
+                 src.name, len(groups), len(cuts) + 1)
+    return cuts
+
+
+def _split(src: Path, chunk_bytes: int | None = None,
+           cut_times: list[float] | None = None) -> list[Path] | None:
     """Split `src` into <=chunk-size parts beside it via AutoSplitter. Returns
     the verified part paths, or None on any failure (no parts trusted).
 
     `chunk_bytes` overrides the default target part size (split_chunk_bytes);
-    used when a caller drives a smaller split trigger (recorder split mode)."""
+    used when a caller drives a smaller split trigger (recorder split mode).
+    `cut_times` (when non-empty) is passed to the in-process splitter so parts
+    cut at the planned keyframes; a CLI-only fallback cannot cut at times and
+    falls back to today's size split, logging one warning."""
     target_gib = (chunk_bytes if chunk_bytes is not None
                   else split_chunk_bytes()) / (1024 ** 3)
 
     run_split = _load_run_split()
     if run_split is not None:
-        return _split_in_process(run_split, src, target_gib)
+        return _split_in_process(run_split, src, target_gib, cut_times)
 
     cli = _find_cli()
     if cli is not None:
+        if cut_times:
+            log.warning("media_prep: CLI splitter cannot use the cut plan for "
+                        "%s — ignoring it and doing the size split", src.name)
         return _split_via_cli(cli, src, target_gib)
 
     log.error("media_prep: AutoSplitter not found (import or CLI; set "
@@ -621,12 +767,14 @@ def _split(src: Path, chunk_bytes: int | None = None) -> list[Path] | None:
     return None
 
 
-def _split_in_process(run_split, src: Path, target_gib: float) -> list[Path] | None:
+def _split_in_process(run_split, src: Path, target_gib: float,
+                      cut_times: list[float] | None = None) -> list[Path] | None:
     try:
         result = run_split(
             input_path=str(src),
             target_size_gb=target_gib,
             output_dir=str(src.parent),
+            **({"cut_times": cut_times} if cut_times else {}),
         )
     except Exception as e:   # AutoSplitter raises ValueError/RuntimeError
         log.warning("media_prep: AutoSplitter failed on %s: %s", src.name, e)
@@ -638,8 +786,12 @@ def _split_in_process(run_split, src: Path, target_gib: float) -> list[Path] | N
         _cleanup_split_debris(src)
         return None
     _unlink(src.parent / f"{src.stem}_segments.txt")
-    log.info("media_prep: split %s → %d part(s) of <=%.2f GiB",
-             src.name, len(result.parts), target_gib)
+    if cut_times:
+        log.info("media_prep: split %s → %d part(s) at %d cut point(s)",
+                 src.name, len(result.parts), len(cut_times))
+    else:
+        log.info("media_prep: split %s → %d part(s) of <=%.2f GiB",
+                 src.name, len(result.parts), target_gib)
     return [Path(p) for p in result.parts]
 
 
@@ -894,6 +1046,11 @@ def prepare(path: Path, *, split_seconds: float | None = None) -> PrepResult:
         and split_seconds > 0
         and probe.duration > split_seconds
     )
+    plan: list[float] | None = None
+    if split_seconds is not None and split_seconds > 0 and streamable:
+        plan = _plan_cuts(path, known_size, probe.duration, split_seconds, ceiling)
+        if plan is not None:
+            duration_split = bool(plan)
 
     if streamable and not oversize and not duration_split:
         return PrepResult.passthrough(path)        # already perfect
@@ -930,10 +1087,14 @@ def prepare(path: Path, *, split_seconds: float | None = None) -> PrepResult:
                 oversize = converted.stat().st_size > ceiling
             except OSError:
                 oversize = False
+            if split_seconds is not None and split_seconds > 0:
+                conv_size = _stat_size(converted)
+                plan = _plan_cuts(converted, conv_size, probe.duration,
+                                  split_seconds, ceiling)
 
         # 2. Split if oversized or duration split mode demands it.
         if oversize or duration_split:
-            if duration_split:
+            if duration_split and probe.duration > 0:
                 split_size = _stat_size(to_split)
                 if split_size > 0:
                     chunk_target = int(split_size * (split_seconds / probe.duration))
@@ -941,7 +1102,10 @@ def prepare(path: Path, *, split_seconds: float | None = None) -> PrepResult:
                         chunk_target = split_chunk_bytes()
             if converted is not None:
                 _cleanup_split_debris(converted)
-            parts = _split(to_split, chunk_target)
+            if plan:
+                parts = _split(to_split, chunk_target, cut_times=plan)
+            else:
+                parts = _split(to_split, chunk_target)
             if parts is None:
                 if _splitter_available():
                     _record_split_failure(path)
