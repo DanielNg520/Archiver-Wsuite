@@ -504,7 +504,7 @@ def test_kill_between_convert_and_split(tmp: Path) -> None:
         recorded_visible_mp4: list[list[str]] = []
         orig_split = media_prep._split
 
-        def fake_split(to_split: Path, chunk_bytes: int | None = None) -> list[Path] | None:
+        def fake_split(to_split: Path, chunk_bytes: int | None = None, cut_times: object = None) -> list[Path] | None:
             recorded_to_split.append(to_split)
             visible = [p.name for p in folder.iterdir()
                        if p.name.endswith(".mp4") and not p.name.startswith(".")]
@@ -828,6 +828,11 @@ def test_size_groups() -> None:
           == [(0, 6, S)], "blip between same sizes")
     check(run([(0, *S), (2, *S), (100, *S), (102, *S)])
           == [(0, 2, S), (100, 102, S)], "jump inside a same-size run")
+    check(run([(0, *S), (2, *S), (200, *D)])
+          == [(0, 2, S), (200, 200, D)],
+          "trailing post-jump keyframe is its own group")
+    check(run([(0, *S), (2, *S), (3, *B), (200, *D)])
+          == [(0, 3, S), (200, 200, D)], "blip, jump, trailing keyframe")
     check(run([(0, *S)]) == [(0, 0, S)], "single keyframe")
     check(run([]) == [], "empty")
 
@@ -848,16 +853,39 @@ def test_cut_times() -> None:
     check(media_prep._cut_times([], 10) == [], "no groups")
 
 
-def test_duet_split(tmp: Path) -> None:
-    print("\n── duet split on size change ──")
-    if media_prep._load_run_split() is None:
-        print("  skip: AutoSplitter unavailable")
-        return
-    a_flv = tmp / "duet_a.flv"
-    b_flv = tmp / "duet_b.flv"
-    joined_flv = tmp / "duet_joined.flv"
-    joined_mp4 = tmp / "duet_joined.mp4"
-    list_txt = tmp / "duet_list.txt"
+def test_merge_short_groups() -> None:
+    print("\n── merge_short_groups ──")
+    S, D = (640, 1280), (720, 1280)
+
+    def grp(start, last, size):
+        return media_prep._SizeGroup(start, last, size[0], size[1])
+
+    def run(groups):
+        return [(g.start, g.last, (g.width, g.height))
+                for g in media_prep._merge_short_groups(groups)]
+
+    check(run([grp(0, 100, S), grp(102, 110, D), grp(112, 200, S)])
+          == [(0, 200, S)], "short middle merges into prev then joins next")
+    check(run([grp(0, 10, D), grp(12, 200, S)])
+          == [(0, 200, S)], "short leading merges into next")
+    check(run([grp(0, 100, S), grp(300, 300, D)])
+          == [(0, 100, S), (300, 300, D)],
+          "short group after jump stays separate")
+    check(run([grp(0, 100, S), grp(102, 200, D)])
+          == [(0, 100, S), (102, 200, D)],
+          "two long groups remain unchanged")
+    check(run([grp(0, 100, S), grp(102, 110, D), grp(300, 400, S)])
+          == [(0, 110, S), (300, 400, S)],
+          "short middle merges into prev, jump blocks next")
+    check(run([]) == [], "empty")
+
+
+def _make_duet(tmp: Path, name: str) -> tuple[Path, Path]:
+    a_flv = tmp / f"{name}_a.flv"
+    b_flv = tmp / f"{name}_b.flv"
+    joined_flv = tmp / f"{name}_joined.flv"
+    joined_mp4 = tmp / f"{name}_joined.mp4"
+    list_txt = tmp / f"{name}_list.txt"
     _ffmpeg(["-f", "lavfi", "-i", "testsrc=size=240x160:rate=10:duration=4",
              "-f", "lavfi", "-i", "sine=frequency=440:duration=4",
              "-c:v", "libx264", "-g", "10", "-pix_fmt", "yuv420p",
@@ -871,7 +899,21 @@ def test_duet_split(tmp: Path) -> None:
              "-c", "copy", str(joined_flv)])
     _ffmpeg(["-i", str(joined_flv), "-c", "copy",
              "-movflags", "+faststart", str(joined_mp4)])
-    res = media_prep.prepare(joined_mp4, split_seconds=600)
+    return joined_flv, joined_mp4
+
+
+def test_duet_split(tmp: Path) -> None:
+    print("\n── duet split on size change ──")
+    if media_prep._load_run_split() is None:
+        print("  skip: AutoSplitter unavailable")
+        return
+    _, joined_mp4 = _make_duet(tmp, "duet")
+    orig_min = media_prep._MIN_GROUP_S
+    media_prep._MIN_GROUP_S = 1.0
+    try:
+        res = media_prep.prepare(joined_mp4, split_seconds=600)
+    finally:
+        media_prep._MIN_GROUP_S = orig_min
     check(res.ok, "duet prepare succeeded")
     check(res.transformed, "duet prepare transformed")
     check(res.individual, "duet prepare individual")
@@ -884,30 +926,94 @@ def test_duet_split(tmp: Path) -> None:
         p.unlink(missing_ok=True)
 
 
+def test_duet_size_only_split(tmp: Path) -> None:
+    print("\n── duet split on size change (over ceiling, no split_seconds) ──")
+    if media_prep._load_run_split() is None:
+        print("  skip: AutoSplitter unavailable")
+        return
+    _, joined_mp4 = _make_duet(tmp, "duet_size_only")
+    size = joined_mp4.stat().st_size
+    orig_min = media_prep._MIN_GROUP_S
+    media_prep._MIN_GROUP_S = 1.0
+    os.environ["ARCHIVER_TG_MAX_UPLOAD_BYTES"] = str(size - 1)
+    os.environ["ARCHIVER_SPLIT_CHUNK_BYTES"] = str(size)
+    try:
+        res = media_prep.prepare(joined_mp4)
+    finally:
+        media_prep._MIN_GROUP_S = orig_min
+        del os.environ["ARCHIVER_TG_MAX_UPLOAD_BYTES"]
+        del os.environ["ARCHIVER_SPLIT_CHUNK_BYTES"]
+    check(res.ok, "duet size-only prepare succeeded")
+    check(len(res.outputs) == 2, "duet size-only split produced two outputs")
+    w1 = {w for _, w, _ in (media_prep._keyframes(res.outputs[0]) or [])}
+    w2 = {w for _, w, _ in (media_prep._keyframes(res.outputs[1]) or [])}
+    check(w1 == {240}, "first output keyframes are all 240 wide")
+    check(w2 == {320}, "second output keyframes are all 320 wide")
+    for p in res.outputs:
+        p.unlink(missing_ok=True)
+
+
+def test_duet_converted_split(tmp: Path) -> None:
+    print("\n── duet split after conversion ──")
+    if media_prep._load_run_split() is None:
+        print("  skip: AutoSplitter unavailable")
+        return
+    joined_flv, joined_mp4 = _make_duet(tmp, "duet_converted")
+    joined_mp4.unlink(missing_ok=True)
+    orig_min = media_prep._MIN_GROUP_S
+    media_prep._MIN_GROUP_S = 1.0
+    try:
+        res = media_prep.prepare(joined_flv, split_seconds=600)
+    finally:
+        media_prep._MIN_GROUP_S = orig_min
+    check(res.ok, "duet converted prepare succeeded")
+    check(res.converted, "duet converted prepare converted")
+    check(len(res.outputs) == 2, "duet converted split produced two outputs")
+    w1 = {w for _, w, _ in (media_prep._keyframes(res.outputs[0]) or [])}
+    w2 = {w for _, w, _ in (media_prep._keyframes(res.outputs[1]) or [])}
+    check(w1 == {240}, "first output keyframes are all 240 wide")
+    check(w2 == {320}, "second output keyframes are all 320 wide")
+    for p in res.outputs:
+        p.unlink(missing_ok=True)
+
+
 def main() -> None:
     print("media_prep self-test")
     with tempfile.TemporaryDirectory() as d:
         tmp = Path(d)
-        test_decisions(tmp)
-        test_split(tmp)
-        test_split_seconds(tmp)
-        test_duet_split(tmp)
-        test_split_via_cli(tmp)
-        test_ingest_folder(tmp)
-        test_delete_after_split_off(tmp)
-        test_flv_not_kept_as_document(tmp)
-        test_prep_lock_busy(tmp)
-        test_convert_publishes_atomically(tmp)
-        test_convert_never_clobbers(tmp)
-        test_streamable_temp_hidden(tmp)
-        test_kill_between_convert_and_split(tmp)
-        test_split_backoff(tmp)
-        test_cleanup_split_debris(tmp)
-        test_split_backoff_env_and_prune(tmp)
-        test_recover_oversize_skips_backoff(tmp)
+        cfg_dir = tmp / "config"
+        cfg_dir.mkdir()
+        prev_cfg = os.environ.get("ARCHIVER_CONFIG_HOME")
+        os.environ["ARCHIVER_CONFIG_HOME"] = str(cfg_dir)
+        try:
+            test_decisions(tmp)
+            test_split(tmp)
+            test_split_seconds(tmp)
+            test_duet_split(tmp)
+            test_duet_size_only_split(tmp)
+            test_duet_converted_split(tmp)
+            test_split_via_cli(tmp)
+            test_ingest_folder(tmp)
+            test_delete_after_split_off(tmp)
+            test_flv_not_kept_as_document(tmp)
+            test_prep_lock_busy(tmp)
+            test_convert_publishes_atomically(tmp)
+            test_convert_never_clobbers(tmp)
+            test_streamable_temp_hidden(tmp)
+            test_kill_between_convert_and_split(tmp)
+            test_split_backoff(tmp)
+            test_cleanup_split_debris(tmp)
+            test_split_backoff_env_and_prune(tmp)
+            test_recover_oversize_skips_backoff(tmp)
+        finally:
+            if prev_cfg is None:
+                os.environ.pop("ARCHIVER_CONFIG_HOME", None)
+            else:
+                os.environ["ARCHIVER_CONFIG_HOME"] = prev_cfg
     test_clean_upload_name()
     test_size_groups()
     test_cut_times()
+    test_merge_short_groups()
     test_split_seconds_from_minutes()
     print(f"\nALL PASS ({_checks} checks)")
 

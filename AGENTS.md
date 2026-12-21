@@ -3,9 +3,6 @@
 Single agent doc for this repo. Read first. Traps: `CLAUDE.md`. Architecture: `README.md`. Code map: `DESIGN.md`.
 
 ## Findings
-- F40 [high · 2 · 2026-12-21→2026-12-21] `media_prep._size_groups`: trailing post-jump scrap (ptr.k04_1797449127, ~0.4s, no audio) joins last group; step cut yields audio-only part, stream-count gate fails (verified).
-- F41 [medium · 1 · 2026-12-21→2026-12-21] `media_prep.prepare`: cut plan needs `split_seconds` and a streamable source; size-only splits, `split_minutes=0` and CLI fallback still emit one-size duet parts (verified).
-- F42 [medium · 1 · 2026-12-21→2026-12-21] `media_prep.prepare` non-streamable branch: replans on the converted file but never sets `duration_split`; short duet conversions stay unsplit (verified).
 - F39 [medium · 2 · 2026-12-04→2026-12-04] `recorder record` (bot `/record`): hung hours after `InstanceLock`, before `tiktok.lock`; cause unknown (verified). Next time: `kill -USR1 <pid>`, read `~/.local/log/record/<handle>.log`.
 
 ## Commands
@@ -86,7 +83,10 @@ Single agent doc for this repo. Read first. Traps: `CLAUDE.md`. Architecture: `R
 - Split failures and backoff refusals set `PrepResult.retry_later`; orphaned ingest never memoizes those, so the backoff alone decides the retry.
 - A missing AutoSplitter records no backoff; `.backoff` files 7 days past `until` are pruned on the next split failure.
 - Failed-split cleanup removes only parts with the source's extension.
-- Cut plan (`_plan_cuts`): `_keyframes` scan, `_size_groups`, `_cut_times` give midpoint cuts at size switches or jumps over 30s, plus `split_seconds` steps inside groups.
+- Cut plan (`_plan_cuts`): `_keyframes` scan, `_size_groups`, `_merge_short_groups`, `_cut_times` give midpoint cuts at size switches or jumps over 30s, plus steps inside groups.
+- The plan runs when `split_seconds > 0` or the file is over the ceiling, also on a converted file; without `split_seconds` the step is chunk-sized.
+- Groups under `_MIN_GROUP_S` (30s) merge into a neighbour, never across a jump; a lone keyframe after a jump at file end stays its own part.
+- CLI splitter fallback ignores the cut plan and logs a warning; live splits import AutoSplitter in-process.
 - A single-keyframe size run counts as a switch blip and merges; a genuine one-keyframe duet is indistinguishable.
 - Trap: the segment muxer measures cut times from the file's first timestamp, not raw pts, hence midpoint cuts; gaps under two keyframe intervals tolerate little offset (unverified).
 - Trap: a plan of `[]` clears `duration_split`, so a file barely over `split_seconds` with one size group passes whole.
@@ -99,6 +99,8 @@ Single agent doc for this repo. Read first. Traps: `CLAUDE.md`. Architecture: `R
 ## Decisions
 
 - Single silent videos stay Telegram GIFs; only album items get `nosound_video=True` (owner, 2026-12-11).
+- Duet cut plan: a trailing post-jump scrap stays its own part, even with fewer streams (owner, 2026-12-21).
+- Duet cut plan: duet/solo groups shorter than ~30s merge into a neighbour (owner, 2026-12-21).
 - No `fast_upload` sender pool: setup is about 1.4s per file over 10 MiB, about 29 min/month, not worth it (owner, 2026-12-11).
 
 - Recorder falls back to `~/.recorder/<user>/` when StoragEDGE is absent (owner, 2026-10-09).
@@ -153,13 +155,9 @@ Single agent doc for this repo. Read first. Traps: `CLAUDE.md`. Architecture: `R
 
 ## Carryover
 
-### Duet/solo cut plan (F40-F42)
-- Step 1 remaining: fix trailing scrap (after owner answer); fix F41, F42; add `_size_groups` test for the trailing post-jump case.
-- Re-run real check on ptr.k04_1797449127; `ops restart` workers only after `ops health` shows no live recording.
-- Then the queued ptr.k04 files upload.
+### Duet/solo cut plan
+- Watch: ptr.k04_1797449127 (11 parts) and ptr.k04_1797268852 (27 parts) queued 2026-12-21; `_part010` of 1797449127 is 0.2s video-only.
 - Step 2: duet/solo caption marking via ingest `caption_for` plus per-item album captions in dispatcher `send.py`.
-- Ask owner: trailing post-jump scrap with no audio: drop it (needs splitter end-trim plus packet-gate change) or accept a part with fewer streams?
-- Ask owner: merge duet/solo groups shorter than ~30s (flapping layouts give 10-30s parts) or keep tiny parts?
 
 - **Watch:** fast-album `media rejected by destination (album` should drop near zero (was 19/21 for albums with silent videos); residual rejections still retry natively.
 

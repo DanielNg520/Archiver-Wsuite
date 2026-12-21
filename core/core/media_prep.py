@@ -601,6 +601,7 @@ def _cleanup_split_debris(src: Path) -> None:
 
 _KEYFRAME_SCAN_TIMEOUT_S = 600  # ffprobe keyframe scan timeout; a 4 h file scans in ~10 s
 _KEYFRAME_JUMP_S = 30.0  # a keyframe this much later than the previous one starts a new group
+_MIN_GROUP_S = 30.0  # shorter size groups merge into a neighbour
 _MIN_TAIL_FRACTION = 0.05  # no duration cut closer than step_s * this to a group's end
 
 
@@ -645,7 +646,8 @@ def _size_groups(keyframes: list[tuple[float, int, int]]) -> list[_SizeGroup]:
     keyframe is a switch "blip": it joins the group before it, or, at the file
     start or right after a timestamp jump, becomes the start of the group
     after it, so a jump never lands inside a part. A timestamp jump always
-    forces a new group even when the size is unchanged."""
+    forces a new group even when the size is unchanged. A trailing blip
+    right after a jump becomes its own group."""
     if not keyframes:
         return []
 
@@ -686,13 +688,52 @@ def _size_groups(keyframes: list[tuple[float, int, int]]) -> list[_SizeGroup]:
             pending = None
     if pending is not None:           # only blips after the last group
         if groups:
-            g = groups[-1]
-            groups[-1] = _SizeGroup(g.start, max(g.last, pending),
-                                    g.width, g.height)
+            groups.append(_SizeGroup(pending, keyframes[-1][0],
+                                     keyframes[-1][1], keyframes[-1][2]))
         else:
             groups.append(_SizeGroup(pending, keyframes[-1][0],
                                      keyframes[0][1], keyframes[0][2]))
     return groups
+
+
+def _merge_short_groups(groups: list[_SizeGroup]) -> list[_SizeGroup]:
+    """Merge groups shorter than _MIN_GROUP_S into an adjacent neighbour
+    when no jump separates them, preferring the previous group. Coalesces
+    adjacent same-size groups without a jump after merging, repeating until
+    no short group can merge."""
+    out = list(groups)
+    while True:
+        for i, g in enumerate(out):
+            has_next = i + 1 < len(out) and out[i + 1].start - g.last <= _KEYFRAME_JUMP_S
+            length = (out[i + 1].start if has_next else g.last) - g.start
+            if length >= _MIN_GROUP_S:
+                continue
+            if i > 0 and g.start - out[i - 1].last <= _KEYFRAME_JUMP_S:
+                n = out[i - 1]
+                out[i - 1 : i + 1] = [
+                    _SizeGroup(min(n.start, g.start), max(n.last, g.last), n.width, n.height)
+                ]
+            elif has_next:
+                n = out[i + 1]
+                out[i : i + 2] = [
+                    _SizeGroup(min(n.start, g.start), max(n.last, g.last), n.width, n.height)
+                ]
+            else:
+                continue
+            coalesced: list[_SizeGroup] = [out[0]]
+            for item in out[1:]:
+                prev = coalesced[-1]
+                if ((prev.width, prev.height) == (item.width, item.height)
+                        and item.start - prev.last <= _KEYFRAME_JUMP_S):
+                    coalesced[-1] = _SizeGroup(prev.start, max(prev.last, item.last),
+                                               prev.width, prev.height)
+                else:
+                    coalesced.append(item)
+            out = coalesced
+            break
+        else:
+            break
+    return out
 
 
 def _cut_times(groups: list[_SizeGroup], step_s: float) -> list[float]:
@@ -719,18 +760,22 @@ def _cut_times(groups: list[_SizeGroup], step_s: float) -> list[float]:
     return cuts
 
 
-def _plan_cuts(src: Path, size: int, duration: float, split_seconds: float,
-               ceiling: int) -> list[float] | None:
+def _plan_cuts(src: Path, size: int, duration: float,
+               split_seconds: float | None, ceiling: int) -> list[float] | None:
     """Cut plan for a recording: size/switch groups plus periodic cuts inside
-    them. Returns None when the keyframe scan fails (caller keeps the old
-    duration-split decision)."""
+    them. Short groups merge into a neighbour; split_seconds None/<=0 does a
+    size-only split. Returns None when the keyframe scan fails (caller keeps
+    the old duration-split decision)."""
     keyframes = _keyframes(src)
     if keyframes is None:
         return None
-    step = split_seconds
-    if duration > 0 and size > 0 and size * split_seconds / duration > ceiling:
-        step = duration * split_chunk_bytes() / size
-    groups = _size_groups(keyframes)
+    if split_seconds is not None and split_seconds > 0:
+        step = split_seconds
+        if duration > 0 and size > 0 and size * split_seconds / duration > ceiling:
+            step = duration * split_chunk_bytes() / size
+    else:
+        step = duration * split_chunk_bytes() / size if duration > 0 and size > 0 else 0.0
+    groups = _merge_short_groups(_size_groups(keyframes))
     cuts = _cut_times(groups, step)
     if len(groups) > 1:
         log.info("media_prep: %s has %d size group(s) → %d part(s)",
@@ -1039,17 +1084,14 @@ def prepare(path: Path, *, split_seconds: float | None = None) -> PrepResult:
     known_size = probe.size if probe.size > 0 else _stat_size(path)
     oversize = known_size > ceiling if known_size > 0 else False
 
+    has_split_seconds = split_seconds is not None and split_seconds > 0
     # Duration split trigger (recorder split mode): a probed file longer than
     # split_seconds is split even under the ceiling and even if streamable.
-    duration_split = (
-        split_seconds is not None
-        and split_seconds > 0
-        and probe.duration > split_seconds
-    )
+    duration_split = has_split_seconds and probe.duration > split_seconds
     plan: list[float] | None = None
-    if split_seconds is not None and split_seconds > 0 and streamable:
+    if streamable and (oversize or has_split_seconds):
         plan = _plan_cuts(path, known_size, probe.duration, split_seconds, ceiling)
-        if plan is not None:
+        if has_split_seconds and plan is not None:
             duration_split = bool(plan)
 
     if streamable and not oversize and not duration_split:
@@ -1087,10 +1129,12 @@ def prepare(path: Path, *, split_seconds: float | None = None) -> PrepResult:
                 oversize = converted.stat().st_size > ceiling
             except OSError:
                 oversize = False
-            if split_seconds is not None and split_seconds > 0:
+            if oversize or has_split_seconds:
                 conv_size = _stat_size(converted)
                 plan = _plan_cuts(converted, conv_size, probe.duration,
                                   split_seconds, ceiling)
+                if has_split_seconds and plan is not None:
+                    duration_split = bool(plan)
 
         # 2. Split if oversized or duration split mode demands it.
         if oversize or duration_split:
