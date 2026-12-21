@@ -158,6 +158,7 @@ Single agent doc for this repo. Read first. Traps: `CLAUDE.md`. Architecture: `R
 ### Duet/solo cut plan
 - Watch: ptr.k04_1797449127 (11 parts) and ptr.k04_1797268852 (27 parts) queued 2026-12-21; `_part010` of 1797449127 is 0.2s video-only.
 - Step 2: duet/solo caption marking via ingest `caption_for` plus per-item album captions in dispatcher `send.py`.
+- Ask owner: delete `/run/media/dyne/StoragEDGE/.duettest/` (~2 GB test copies, `o2`, `o3`) once those uploads are confirmed?
 
 - **Watch:** fast-album `media rejected by destination (album` should drop near zero (was 19/21 for albums with silent videos); residual rejections still retry natively.
 
