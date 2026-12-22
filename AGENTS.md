@@ -129,7 +129,9 @@ Single agent doc for this repo. Read first. Traps: `CLAUDE.md`. Architecture: `R
 - Trap: the segment muxer measures cut times from the file's first timestamp, not raw pts, hence midpoint cuts; gaps under two keyframe intervals tolerate little offset (unverified).
 - Trap: a plan of `[]` clears `duration_split`, so a file barely over `split_seconds` with one size group passes whole.
 - Parts that mix solo and duet carry one header configuration and switch in-band.
-- Ask owner: does trial clip C (bot chat) play smoothly on the phone, and cleanly through its duet to solo switch near 0:20?
+- Telegram shows a mixed part smoothly but at one size: solo after duet looks stretched sideways (owner's phone, trial C, 2026-12-22).
+- Only duet/solo stretches under 30s end up in mixed parts; alternating short ones can merge into a long mixed part.
+- Ask owner: accept that stretch, or cut at every switch and get more, shorter parts?
 - Trap: ptr.k04 parts from `1797449127` lost their display times (F54 damage); never use them as playback samples.
 - Trap: ffmpeg's concat demuxer does not reproduce several decoder configurations; append FLV bytes past the 13-byte header, both clips written with `-flvflags no_duration_filesize`.
 - Seam: an old splitter without `cut_times` raises TypeError; `_split_in_process` treats it as a split failure and records backoff.
@@ -211,10 +213,11 @@ Single agent doc for this repo. Read first. Traps: `CLAUDE.md`. Architecture: `R
 ### Next: queue, one session each, in order (start here)
 - Code changes go through TriAPI dispatch; autosplitter is the sibling repo `../autosplitter`, imported in-process.
 - Recorder (started 2026-12-22 08:49) and archiver (09:07) predate the one-configuration split fix; restart each when idle.
+- S1, F55: TikTok walk probe; it can miss posts now and blocks the history re-run.
 - S2, F53 (with F56): `drain.album_item_captions` in `dispatcher/dispatcher/drain.py` and the consumers of `core.media_prep.duet_labels`.
-- S3, F54: repair trial on one part of msgs 42313-42322 (`_fakeoppa_1797950644`, parts 000-009).
+- S3, F54 (after S2, so resent albums get right captions): repair trial on one part of msgs 42313-42322 (`_fakeoppa_1797950644`, parts 000-009).
   - Trap: parts cut by the old splitter can end in a phantom ~15s audio duration; `run_split` then falls back to the direct route and keeps several configurations.
-- S4, remove X `Longdesaint`; first check none of its rows is `sending`:
+- S4 (before the history re-run), remove X `Longdesaint`; first check none of its rows is `sending`:
   - `archiver delete --platform x --user Longdesaint`.
   - From a neutral cwd (repo root imports the wrong `core`): `ItemStore.reset_user`.
   - Trash `~/.archive/x/Longdesaint` and `gallery_dl/x/Longdesaint_archive.sqlite3`; clear meta `x_deepwalk:Longdesaint`.
