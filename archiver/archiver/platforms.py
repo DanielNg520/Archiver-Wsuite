@@ -795,17 +795,49 @@ class XPlatform(Platform):
 #  TikTok — yt-dlp for videos, gallery-dl subprocess for photo carousels
 # ══════════════════════════════════════════════════════════════════════════════
 
+_GDL_POST_TIMEOUT = 300
+_GDL_MAX_CONSECUTIVE_FAILURES = 3
+_TIKTOK_POST_GONE_SIGNALS = (
+    "requested post not available",
+    "region locked",
+    "login required to access this post",
+)
+
+
+def _in_photo_archive(archive_path: Path, post_id: str) -> bool:
+    if not archive_path.exists():
+        return False
+    prefix = f"tiktok{post_id}_"
+    conn = sqlite3.connect(archive_path)
+    try:
+        row = conn.execute(
+            "SELECT 1 FROM archive WHERE substr(entry, 1, ?) = ? LIMIT 1",
+            (len(prefix), prefix),
+        ).fetchone()
+        return row is not None
+    except sqlite3.Error:
+        return False
+    finally:
+        conn.close()
+
+
+def _gdl_failure_reason(post_id: str, returncode: int, stderr: str) -> str:
+    lines = [ln.strip() for ln in stderr.splitlines() if ln.strip()]
+    err_lines = [ln for ln in lines if "[error]" in ln]
+    detail = err_lines[0] if err_lines else (lines[-1] if lines else "")
+    if returncode != 0 and detail:
+        return f"photo {post_id}: exit {returncode}: {detail}"
+    if returncode != 0:
+        return f"photo {post_id}: exit {returncode}"
+    return f"photo {post_id}: {detail or 'unknown error'}"
+
+
 class TikTokPlatform(Platform):
     """
-    TikTok needs two extractors: yt-dlp (videos with curl_cffi TLS
-    impersonation) + gallery-dl (photo carousels). Both share the same
-    cookies.txt and can be auto-refreshed from a Firefox profile.
-
-    The seed_archive() method targets the yt-dlp txt archive — that's
-    what blocks TikTok video re-downloads. Photo carousels are
-    deduplicated by gallery-dl, with its OWN archive at a separate path
-    (see `_photo_archive_path`) — fixing a v1 oversight where the photo
-    pass had no archive flag set.
+    TikTok uses yt-dlp to walk the profile and download videos, while
+    identifying photo carousels for targeted single-post gallery-dl runs.
+    Both share cookies.txt; saved photo IDs are recorded in yt-dlp's
+    archive so future walks skip them alongside videos.
     """
     name = "tiktok"
 
@@ -864,21 +896,16 @@ class TikTokPlatform(Platform):
         return d / f"{username}_archive.txt"
 
     def _photo_archive_path(self, username: str) -> Path:
-        """Gallery-dl-format archive for TikTok PHOTO carousels (separate
-        from yt-dlp's video archive). Fixes the v1 oversight where photo
-        re-fetches weren't deduplicated at the extractor level."""
+        """Gallery-dl SQLite archive for photo carousels, used both for
+        gallery-dl deduplication and to confirm saved images."""
         d = Path(self.config.state_dir) / "gallery_dl" / self.name
         d.mkdir(parents=True, exist_ok=True)
         return d / f"{username}_photo_archive.sqlite3"
 
     def seed_archive(self, username: str, entries: Iterable[str]) -> int:
         """
-        Most TikTok entries from identity.archive_entry_for are of the
-        form `tiktok <id>` (yt-dlp txt format). We can't tell from the
-        entry string alone whether the original was a video or a photo,
-        but yt-dlp's archive is the right place for both video IDs to
-        live (photos won't be in there, but gallery-dl will dedup them
-        via its own archive on first re-walk).
+        Seed yt-dlp's txt archive (`tiktok <id>`), which skips both
+        videos and already-saved photo posts during profile walks.
         """
         return _seed_ytdlp_txt(self.archive_path(username), entries)
 
@@ -897,7 +924,8 @@ class TikTokPlatform(Platform):
         else:
             log.info("  First run: fetching all available posts for @%s", username)
 
-        ydl_opts = self._build_ydl_opts(user_dir, date_after, username)
+        photo_ids: list[str] = []
+        ydl_opts = self._build_ydl_opts(user_dir, date_after, username, photo_ids)
         yt_logger = ydl_opts["logger"]
 
         profile_url = f"https://www.tiktok.com/@{username}"
@@ -924,27 +952,44 @@ class TikTokPlatform(Platform):
             yt_logger.errors
         )
 
-        # Photo pass has no date cutoff and always starts from the newest post,
-        # so it never affects `last_incomplete`.
-        gone_from_photos = self._download_photo_posts(username, user_dir)
-
         if auth_failed:
             raise AuthError("TikTok auth appears expired (yt-dlp reported login failure).")
         # Require BOTH extractors to agree the account is gone before retiring
-        # it — a TikTok profile that yields nothing from yt-dlp but is found by
-        # the gallery-dl pass (or vice-versa) is alive, just photo-only/video-
-        # only. Agreement makes a false ban very unlikely.
-        if account_gone and gone_from_photos:
-            raise AccountGoneError(account_gone or gone_from_photos)
+        # it — a TikTok profile that yields nothing from yt-dlp is checked with
+        # gallery-dl so photo-only accounts are not falsely marked gone.
+        if account_gone:
+            gone_from_photos = self._profile_gone_reason(username)
+            if gone_from_photos:
+                raise AccountGoneError(account_gone or gone_from_photos)
 
-        if incomplete_reason:
-            self.last_incomplete = incomplete_reason
+        photo_reason = self._download_photo_posts(username, user_dir, photo_ids)
+        self.last_incomplete = incomplete_reason or photo_reason
 
         return _register_new_files(self.name, username, user_dir, before, db)
 
     def _build_ydl_opts(self, user_dir: Path, date_after: str | None,
-                        username: str) -> dict:
+                        username: str, photo_ids: list[str] | None = None) -> dict:
         from yt_dlp.networking.impersonate import ImpersonateTarget
+
+        collected = photo_ids if photo_ids is not None else []
+
+        def _match_filter(info_dict: dict, *, incomplete: bool = False) -> str | None:
+            if incomplete:
+                # Listing entries lack upload_date; reject old posts by timestamp before opening.
+                if date_after:
+                    ts = info_dict.get("timestamp")
+                    if ts is not None and _ts_to_date_str(ts) < date_after:
+                        return f"Post older than {date_after}"
+                return None
+            formats = info_dict.get("formats") or []
+            if not formats or all(f.get("vcodec") == "none" for f in formats):
+                post_id = info_dict.get("id")
+                if post_id:
+                    pid = str(post_id)
+                    if pid not in collected:
+                        collected.append(pid)
+                return "TikTok photo post (handled by gallery-dl)"
+            return None
 
         pace = self.tt_cfg.pacing
 
@@ -964,9 +1009,8 @@ class TikTokPlatform(Platform):
             "impersonate":         ImpersonateTarget.from_str("chrome"),
             "writeinfojson":       True,
             "overwrites":          False,
-            # TikTok photo carousels appear in profile playlists but have no
-            # video formats. gallery-dl owns those entries in the second pass,
-            # so do not abort the whole yt-dlp profile walk when one is found.
+            # Photo posts may have no video formats; keep the walk alive so
+            # match_filter can collect their IDs and skip them cleanly.
             "ignore_no_formats_error": True,
             # Skip individual bad videos without aborting the walk, but stop
             # early when an outage causes too many total failures in one walk.
@@ -995,79 +1039,124 @@ class TikTokPlatform(Platform):
             "logger":        _YtdlpLogger(),
             "geo_bypass":    True,
             "playlistreverse": False,
+            "match_filter":  _match_filter,
         }
         if date_after:
             from yt_dlp.utils import DateRange
             opts["daterange"] = DateRange(start=date_after, end=None)
         return opts
 
-    # Container extensions gallery-dl must NOT fetch here: those are VIDEOS,
-    # which yt-dlp already downloaded in the same cycle. Letting gallery-dl grab
-    # them too is the TikTok double-upload bug at its source — the same clip
-    # lands twice (`<id>.mp4` from yt-dlp, `<id>_0.mp4` from gallery-dl), wasting
-    # bandwidth and leaving an orphan copy on disk. gallery-dl's job in this pass
-    # is photo carousels ONLY.
+    # Belt-and-suspenders filter so gallery-dl only writes photo images.
     _GDL_SKIP_EXTS = ("mp4", "m4a", "mov", "webm", "mkv", "m4v", "aac", "mp3")
 
-    def _download_photo_posts(self, username: str, user_dir: Path) -> str:
-        """Fetch TikTok photo carousels via gallery-dl. Returns a gone-reason
-        string if gallery-dl's stderr reports the account is suspended/deleted,
-        else '' (including when gallery-dl is unavailable — absence of evidence
-        is not evidence the account is gone)."""
-        # Drop video files BEFORE download via a per-file metadata filter on the
-        # extension. This is extractor-agnostic (every gallery-dl file carries
-        # `extension`) and, unlike `extractor.tiktok.videos=false`, does NOT
-        # substitute a junk cover image for a skipped video — the video file is
-        # simply not written. Photo posts (jpg/png/webp/heic) pass untouched, so
-        # yt-dlp owns videos and gallery-dl owns photos, with no overlap.
+    def _gdl_base_cmd(self) -> list[str]:
         pace = self.tt_cfg.pacing
-        skip = ",".join(repr(e) for e in self._GDL_SKIP_EXTS)
-        cmd = [
-            # Invoke gallery-dl via OUR OWN interpreter, never the bare
-            # `gallery-dl` command. gallery_dl is a dependency of this venv
-            # (the X strategy imports it in-process), so this always runs a
-            # working copy — a bare name resolves through PATH, where a stale
-            # shim from an unrelated Python can shadow it (exactly how the
-            # recorder's bare `yt-dlp` broke: a dead `pip install --user` shim
-            # was first on PATH). Worse, this path swallows FileNotFoundError
-            # as "skip photo posts", so a broken shim would silently drop a
-            # feature rather than fail loudly.
+        return [
+            # Use the current venv's interpreter rather than a bare PATH shim.
             sys.executable, "-m", "gallery_dl",
             "--cookies",     self.tt_cfg.cookies_file,
-            "--directory",   str(user_dir),
-            "--filename",    "{date:%Y%m%d}_{id}_{num}.{extension}",
-            "--filter",      f"extension not in ({skip})",
-            # v1 oversight fix: photo carousels now have their OWN archive,
-            # preventing re-fetches even when files exist on disk.
-            "--download-archive", str(self._photo_archive_path(username)),
-            # Pace + 429 back-off from TikTok's own Pacing block (matches the
-            # yt-dlp video pass above; --sleep-429 is gallery-dl's rate-limit
-            # wait, the one knob yt-dlp lacks).
-            "--sleep",         str(pace.sleep_min),
             "--sleep-request", str(pace.sleep_request_min),
             "-o", f"extractor.tiktok.sleep-429={pace.sleep_429}",
-            # Align the photo pass's fingerprint to the cookie origin (Firefox).
             "-o", f"extractor.tiktok.browser={self.tt_cfg.browser}",
+            "-o", "extractor.tiktok.videos=false",
+            "-o", "extractor.tiktok.audio=false",
+        ]
+
+    def _profile_gone_reason(self, username: str) -> str:
+        """Simulate a 1-post gallery-dl profile walk to confirm whether the
+        account is gone; returns gone reason or ''."""
+        cmd = [
+            *self._gdl_base_cmd(),
+            "--simulate",
+            "-o", "extractor.tiktok.tiktok-range=1",
             f"https://www.tiktok.com/@{username}",
         ]
         try:
             result = subprocess.run(
                 cmd, capture_output=True, text=True,
-                encoding="utf-8", errors="replace", timeout=600,
+                encoding="utf-8", errors="replace", timeout=120,
             )
-            if result.returncode not in (0, 1):
-                log.warning("  gallery-dl exit %d: %s",
-                            result.returncode, result.stderr[:300])
             reason = _match_account_gone((result.stderr or "").lower())
             if reason:
                 return result.stderr.strip()[:200] or reason
-        except FileNotFoundError:
-            log.debug("  gallery-dl not in PATH; skipping photo posts.")
         except subprocess.TimeoutExpired:
-            log.warning("  gallery-dl timed out (>10 min)")
+            log.warning("  gallery-dl profile check timed out for @%s", username)
         except Exception as e:
-            log.error("  gallery-dl error: %s", e)
+            log.warning("  gallery-dl profile check failed for @%s: %s", username, e)
         return ""
+
+    def _download_photo_posts(self, username: str, user_dir: Path,
+                              post_ids: list[str]) -> str:
+        """Fetch collected TikTok photo carousels via gallery-dl; returns first
+        retryable failure reason, or ''."""
+        if not post_ids:
+            return ""
+
+        pace = self.tt_cfg.pacing
+        skip = ",".join(repr(e) for e in self._GDL_SKIP_EXTS)
+        photo_archive = self._photo_archive_path(username)
+        ytdlp_archive = self.archive_path(username)
+        base_cmd = [
+            *self._gdl_base_cmd(),
+            "--directory",        str(user_dir),
+            "--filename",         "{date:%Y%m%d}_{id}_{num}.{extension}",
+            "--filter",           f"extension not in ({skip})",
+            "--download-archive", str(photo_archive),
+            "--sleep",            str(pace.sleep_min),
+        ]
+
+        saved = 0
+        consecutive_failures = 0
+        first_error = ""
+
+        for idx, post_id in enumerate(post_ids):
+            if idx > 0:
+                time.sleep(pace.sleep_request_min)
+
+            cmd = [*base_cmd, f"https://www.tiktok.com/@{username}/video/{post_id}"]
+            fail_reason = ""
+            try:
+                result = subprocess.run(
+                    cmd, capture_output=True, text=True,
+                    encoding="utf-8", errors="replace",
+                    timeout=_GDL_POST_TIMEOUT,
+                )
+            except subprocess.TimeoutExpired:
+                fail_reason = f"photo {post_id}: gallery-dl timed out after {_GDL_POST_TIMEOUT}s"
+            except Exception as e:
+                fail_reason = f"photo {post_id}: {e}"
+            else:
+                stderr = result.stderr or ""
+                stderr_lower = stderr.lower()
+                if any(sig in stderr_lower for sig in _TIKTOK_POST_GONE_SIGNALS):
+                    log.info("  photo %s permanently unavailable; skipping", post_id)
+                    consecutive_failures = 0
+                    continue
+                if result.returncode == 0 and "[error]" not in stderr:
+                    consecutive_failures = 0
+                    if _in_photo_archive(photo_archive, post_id):
+                        _seed_ytdlp_txt(ytdlp_archive, [f"tiktok {post_id}"])
+                        saved += 1
+                    else:
+                        log.debug("  photo %s: nothing to fetch", post_id)
+                    continue
+                fail_reason = _gdl_failure_reason(post_id, result.returncode, stderr)
+
+            fail_reason = fail_reason[:160]
+            log.warning("  %s", fail_reason)
+            if not first_error:
+                first_error = fail_reason
+            consecutive_failures += 1
+            if consecutive_failures >= _GDL_MAX_CONSECUTIVE_FAILURES:
+                log.warning(
+                    "  gallery-dl stopped after %d consecutive failures",
+                    consecutive_failures,
+                )
+                break
+
+        log.info("  gallery-dl photos: %d/%d saved for @%s",
+                 saved, len(post_ids), username)
+        return first_error
 
 
 _PERMANENT_YTDLP_ERRORS = (

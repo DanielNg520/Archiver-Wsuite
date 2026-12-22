@@ -8,9 +8,9 @@ Code is written through TriAPI; Claude plans, checks and applies. TriAPI cost pe
 - [x] Session 2: lost recordings visible in health (F45)
 - [x] Session 3: `/record` leaves recorder off (F46)
 - [x] Session 4: failed TikTok scans count as complete (F47)
-- [ ] Session 5: TikTok photo pass times out (F48)
+- [x] Session 5: TikTok photo pass times out (F48)
 - [ ] Owner: Wi-Fi (waits until the owner is home; does not block Session 5)
-- [ ] Last, before Cleanup: re-run full history for 43 users
+- [ ] Last, before Cleanup: re-run full history for the users in the list
 - [ ] Cleanup
 
 ## Session 1: archiver deletes the recorder's finished parts
@@ -41,12 +41,12 @@ Code is written through TriAPI; Claude plans, checks and applies. TriAPI cost pe
 - Test: `archiver._selftest_incomplete_walk`.
 
 ## Session 5: TikTok photo pass times out
-- `_download_photo_posts` runs gallery-dl over every post from the newest, with no cutoff, under a 600s limit and 15s per request.
-- First confirm the cause: do photo posts older than the first 10 minutes ever arrive? Then design the fix.
-- Reuse to consider: the yt-dlp pass already lists every post, photo posts included.
+- Behaviour and seams: `AGENTS.md`, Durable behavior notes. Test: `archiver._selftest_incomplete_walk`.
 
 ## Re-run full history (owner approved, 2026-12-21)
-- Users: `$CONFIG/archiver-suite/f47-rearm-users.txt` (43 TikTok users with a failed walk, 2026-12-14 to 2026-12-21).
+- Users: `$CONFIG/archiver-suite/f47-rearm-users.txt`: failed walks (F47) plus users with photo posts never fetched (F48).
+- `f48-backup/` beside it holds the old yt-dlp archives and `missing-photo-ids.txt`; check those ids against the photo archives after the run, then delete it.
+- Ask owner: delete the leftover `.mp3`/`.m4a` soundtracks in `~/.archive/tiktok` (513 MB, never uploaded) after the photos are recovered?
 - Only when all fixes are done and the dispatcher queue is drained (owner, 2026-12-21), and the Wi-Fi check below passes.
 - Skip names no longer on the roster.
 - For each: `ItemStore.rearm_full_history("tiktok", user)` and `platforms.close_walk`; the loop then walks them. Delete the list afterwards.

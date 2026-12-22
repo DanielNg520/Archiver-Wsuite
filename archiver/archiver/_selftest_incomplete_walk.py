@@ -9,6 +9,8 @@ Standalone (no pytest). Real ItemStore and PolicyStore on temp dirs,
 monkeypatched extractors and lock reader — no network, no real sleeps.
 """
 import asyncio
+import sqlite3
+import subprocess
 import sys
 import tempfile
 import time
@@ -198,6 +200,11 @@ class _FakeYoutubeDL:
         if isinstance(write_name, str) and write_name:
             out_dir = Path(self.opts["outtmpl"]).parent
             _write_media(out_dir / write_name, b"V" * 200)
+        match_filter = self.opts.get("match_filter")
+        infos = _YDL_BEHAVIOR.get("infos")
+        if callable(match_filter) and isinstance(infos, (list, tuple)):
+            for info in infos:
+                match_filter(info, incomplete=False)
         logger = self.opts.get("logger")
         errors = _YDL_BEHAVIOR.get("errors", ())
         if isinstance(errors, (list, tuple)) and logger is not None:
@@ -658,16 +665,32 @@ def _test_tiktok_platform() -> None:
                         ],
                         "ret": 1,
                     })
-                    raised_gone = False
+                    orig_gone = plat._profile_gone_reason
+                    plat._profile_gone_reason = lambda _u: ""
                     try:
-                        n_gone = plat.download("tt_gone", db)
-                    except AccountGoneError:
-                        raised_gone = True
-                        n_gone = -1
-                    check(
-                        not raised_gone and n_gone == 0,
-                        "5f. gone wording from yt-dlp alone does not raise AccountGoneError when photo stub returns ''",
-                    )
+                        raised_gone = False
+                        try:
+                            n_gone = plat.download("tt_gone", db)
+                        except AccountGoneError:
+                            raised_gone = True
+                            n_gone = -1
+                        check(
+                            not raised_gone and n_gone == 0,
+                            "5f. gone wording from yt-dlp alone does not raise AccountGoneError when _profile_gone_reason returns ''",
+                        )
+
+                        plat._profile_gone_reason = lambda _u: "user not found"
+                        raised_gone_both = False
+                        try:
+                            plat.download("tt_gone", db)
+                        except AccountGoneError:
+                            raised_gone_both = True
+                        check(
+                            raised_gone_both,
+                            "5g. gone wording from yt-dlp with _profile_gone_reason reason raises AccountGoneError",
+                        )
+                    finally:
+                        plat._profile_gone_reason = orig_gone
                 finally:
                     plat._download_photo_posts = orig_photos
             finally:
@@ -677,6 +700,353 @@ def _test_tiktok_platform() -> None:
         _YDL_URLS.clear()
         _YDL_BEHAVIOR.clear()
         yt_dlp.YoutubeDL = orig_ydl
+
+
+def _test_tiktok_photos() -> None:
+    orig_run = ap.subprocess.run
+    orig_sleep = ap.time.sleep
+    orig_ydl = yt_dlp.YoutubeDL
+
+    cmds: list[list[str]] = []
+    sleeps: list[float] = []
+    actions: dict[str, str] = {}
+    profile_mode: dict[str, str] = {"mode": "gone"}
+
+    def _fake_sleep(secs: float) -> None:
+        sleeps.append(secs)
+
+    def _fake_run(cmd, *args, **kwargs):
+        cmd_list = [str(c) for c in cmd]
+        cmds.append(cmd_list)
+        target = cmd_list[-1]
+        if "/video/" in target:
+            post_id = target.rsplit("/", 1)[-1]
+            action = actions.get(post_id, "nothing")
+            if action == "save":
+                out_dir = Path(cmd_list[cmd_list.index("--directory") + 1])
+                _write_media(out_dir / f"20260201_{post_id}_1.jpg", b"P" * 200)
+                archive_path = Path(cmd_list[cmd_list.index("--download-archive") + 1])
+                archive_path.parent.mkdir(parents=True, exist_ok=True)
+                conn = sqlite3.connect(archive_path)
+                try:
+                    conn.execute(
+                        "CREATE TABLE IF NOT EXISTS archive (entry TEXT PRIMARY KEY)"
+                    )
+                    conn.execute(
+                        "INSERT OR IGNORE INTO archive (entry) VALUES (?)",
+                        (f"tiktok{post_id}_1_x",),
+                    )
+                    conn.commit()
+                finally:
+                    conn.close()
+                return subprocess.CompletedProcess(cmd_list, 0, stdout="", stderr="")
+            if action == "fail":
+                return subprocess.CompletedProcess(
+                    cmd_list,
+                    4,
+                    stdout="",
+                    stderr=f"[tiktok][error] {post_id}: download failed\n",
+                )
+            if action == "silent":
+                return subprocess.CompletedProcess(
+                    cmd_list,
+                    0,
+                    stdout="",
+                    stderr=f"[tiktok][error] {post_id}: silent error\n",
+                )
+            if action == "gone":
+                return subprocess.CompletedProcess(
+                    cmd_list,
+                    0,
+                    stdout="",
+                    stderr=f"[tiktok][error] https://www.tiktok.com/@u/video/{post_id}: Requested post not available\n",
+                )
+            if action == "timeout":
+                raise subprocess.TimeoutExpired(cmd_list, kwargs.get("timeout", 300))
+            return subprocess.CompletedProcess(cmd_list, 0, stdout="", stderr="")
+
+        mode = profile_mode["mode"]
+        if mode == "gone":
+            return subprocess.CompletedProcess(
+                cmd_list,
+                0,
+                stdout="",
+                stderr="[tiktok][error] https://www.tiktok.com/@u: User not found\n",
+            )
+        if mode == "timeout":
+            raise subprocess.TimeoutExpired(cmd_list, kwargs.get("timeout", 120))
+        return subprocess.CompletedProcess(cmd_list, 0, stdout="", stderr="")
+
+    ap.subprocess.run = _fake_run
+    ap.time.sleep = _fake_sleep
+    yt_dlp.YoutubeDL = _FakeYoutubeDL
+    try:
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            cfg = _make_tiktok_config(
+                tmp,
+                (
+                    "u_save",
+                    "u_retry",
+                    "u_skip",
+                    "u_fail5",
+                    "u_seq5",
+                    "u_empty",
+                    "u_sleep",
+                    "u_e2e_ok",
+                    "u_e2e_fail",
+                    "u",
+                ),
+            )
+            db = ItemStore.open(str(tmp / "tiktok_photos.db"))
+            try:
+                plat = TikTokPlatform(cfg)
+
+                # a. match_filter collection
+                collected: list[str] = []
+                ydl_opts = plat._build_ydl_opts(
+                    plat.download_root("u_save"), None, "u_save", collected
+                )
+                mf = ydl_opts["match_filter"]
+                r_audio1 = mf(
+                    {"id": "101", "formats": [{"vcodec": "none", "acodec": "mp4a"}]},
+                    incomplete=False,
+                )
+                r_audio2 = mf(
+                    {"id": "101", "formats": [{"vcodec": "none", "acodec": "mp4a"}]},
+                    incomplete=False,
+                )
+                r_empty1 = mf({"id": "102", "formats": []}, incomplete=False)
+                r_empty2 = mf({"id": "102", "formats": []}, incomplete=False)
+                r_video = mf({"id": "103", "formats": [{"vcodec": "h264"}]}, incomplete=False)
+                r_inc = mf({"id": "104", "formats": []}, incomplete=True)
+                check(
+                    isinstance(r_audio1, str)
+                    and isinstance(r_audio2, str)
+                    and isinstance(r_empty1, str)
+                    and isinstance(r_empty2, str)
+                    and r_video is None
+                    and r_inc is None
+                    and collected == ["101", "102"],
+                    "8a. match_filter collects audio-only and empty-format posts once and ignores video or incomplete calls",
+                )
+
+                # a2. match_filter date_after on incomplete entries
+                collected_date: list[str] = []
+                mf_date = plat._build_ydl_opts(
+                    plat.download_root("u_save"), "20261217", "u_save", collected_date
+                )["match_filter"]
+                r_old = mf_date({"id": "105", "timestamp": 1797379200}, incomplete=True)
+                r_on_date = mf_date({"id": "106", "timestamp": 1797465600}, incomplete=True)
+                r_no_ts = mf_date({"id": "107"}, incomplete=True)
+                collected_no_date: list[str] = []
+                mf_no_date = plat._build_ydl_opts(
+                    plat.download_root("u_save"), None, "u_save", collected_no_date
+                )["match_filter"]
+                r_no_date_old = mf_no_date(
+                    {"id": "108", "timestamp": 1797379200}, incomplete=True
+                )
+                check(
+                    isinstance(r_old, str)
+                    and r_on_date is None
+                    and r_no_ts is None
+                    and r_no_date_old is None
+                    and collected_date == []
+                    and collected_no_date == [],
+                    "8a2. match_filter rejects entries before date_after on incomplete calls without collecting",
+                )
+
+                # b. saved post
+                cmds.clear()
+                actions["201"] = "save"
+                res_save = plat._download_photo_posts(
+                    "u_save", plat.download_root("u_save"), ["201"]
+                )
+                txt_save = plat.archive_path("u_save").read_text(encoding="utf-8")
+                check(
+                    res_save == ""
+                    and "tiktok 201" in txt_save
+                    and len(cmds) == 1
+                    and cmds[0][-1] == "https://www.tiktok.com/@u_save/video/201"
+                    and "extractor.tiktok.videos=false" in cmds[0],
+                    "8b. saved photo post returns '', records id in yt-dlp archive, and passes single URL + videos=false",
+                )
+
+                # c. fail, silent error, timeout, and retry
+                actions["301"] = "fail"
+                actions["302"] = "silent"
+                actions["303"] = "timeout"
+                res_fail = plat._download_photo_posts(
+                    "u_retry", plat.download_root("u_retry"), ["301"]
+                )
+                res_silent = plat._download_photo_posts(
+                    "u_retry", plat.download_root("u_retry"), ["302"]
+                )
+                res_timeout = plat._download_photo_posts(
+                    "u_retry", plat.download_root("u_retry"), ["303"]
+                )
+                txt_retry_path = plat.archive_path("u_retry")
+                txt_retry_before = (
+                    txt_retry_path.read_text(encoding="utf-8")
+                    if txt_retry_path.exists()
+                    else ""
+                )
+                actions["301"] = "save"
+                res_retry_ok = plat._download_photo_posts(
+                    "u_retry", plat.download_root("u_retry"), ["301"]
+                )
+                txt_retry_after = txt_retry_path.read_text(encoding="utf-8")
+                check(
+                    bool(res_fail)
+                    and "301" in res_fail
+                    and bool(res_silent)
+                    and "302" in res_silent
+                    and bool(res_timeout)
+                    and "303" in res_timeout
+                    and "301" not in txt_retry_before
+                    and "302" not in txt_retry_before
+                    and "303" not in txt_retry_before
+                    and res_retry_ok == ""
+                    and "tiktok 301" in txt_retry_after,
+                    "8c. fail, silent error, and timeout return reason with post id and omit archive; retry save returns '' and records id",
+                )
+
+                # d. gone and nothing
+                actions["401"] = "gone"
+                actions["402"] = "nothing"
+                res_gone = plat._download_photo_posts(
+                    "u_skip", plat.download_root("u_skip"), ["401"]
+                )
+                res_nothing = plat._download_photo_posts(
+                    "u_skip", plat.download_root("u_skip"), ["402"]
+                )
+                txt_skip_path = plat.archive_path("u_skip")
+                txt_skip = (
+                    txt_skip_path.read_text(encoding="utf-8")
+                    if txt_skip_path.exists()
+                    else ""
+                )
+                check(
+                    res_gone == ""
+                    and res_nothing == ""
+                    and "401" not in txt_skip
+                    and "402" not in txt_skip,
+                    "8d. gone and nothing photo posts return '' and are not recorded",
+                )
+
+                # e. consecutive-failure cap and reset on save
+                for pid in ("501", "502", "503", "504", "505"):
+                    actions[pid] = "fail"
+                cmds.clear()
+                res_5fail = plat._download_photo_posts(
+                    "u_fail5",
+                    plat.download_root("u_fail5"),
+                    ["501", "502", "503", "504", "505"],
+                )
+                calls_5fail = len(cmds)
+
+                actions["601"] = "fail"
+                actions["602"] = "fail"
+                actions["603"] = "save"
+                actions["604"] = "fail"
+                actions["605"] = "fail"
+                cmds.clear()
+                plat._download_photo_posts(
+                    "u_seq5",
+                    plat.download_root("u_seq5"),
+                    ["601", "602", "603", "604", "605"],
+                )
+                calls_seq5 = len(cmds)
+                txt_seq5 = plat.archive_path("u_seq5").read_text(encoding="utf-8")
+                check(
+                    bool(res_5fail)
+                    and calls_5fail == 3
+                    and calls_seq5 == 5
+                    and "tiktok 603" in txt_seq5,
+                    "8e. 5 failing ids stop after 3 calls; fail-fail-save-fail-fail runs all 5",
+                )
+
+                # f. empty id list
+                cmds.clear()
+                res_empty_ids = plat._download_photo_posts(
+                    "u_empty", plat.download_root("u_empty"), []
+                )
+                check(
+                    res_empty_ids == "" and len(cmds) == 0,
+                    "8f. empty id list returns '' with no subprocess call",
+                )
+
+                # g. sleeps between posts
+                for pid in ("701", "702", "703"):
+                    actions[pid] = "save"
+                sleeps.clear()
+                res_3save = plat._download_photo_posts(
+                    "u_sleep", plat.download_root("u_sleep"), ["701", "702", "703"]
+                )
+                check(
+                    res_3save == "" and len(sleeps) == 2,
+                    "8g. 3 saved photo ids perform exactly 2 inter-post sleeps",
+                )
+
+                # h. download() end to end through _FakeYoutubeDL
+                actions["801"] = "save"
+                _YDL_OPTS.clear()
+                _YDL_URLS.clear()
+                _YDL_BEHAVIOR.clear()
+                _YDL_BEHAVIOR.update({
+                    "infos": [{"id": "801", "formats": [{"vcodec": "none"}]}],
+                    "ret": 0,
+                })
+                n_e2e_ok = plat.download("u_e2e_ok", db)
+                inc_e2e_ok = plat.last_incomplete
+
+                actions["802"] = "fail"
+                _YDL_OPTS.clear()
+                _YDL_URLS.clear()
+                _YDL_BEHAVIOR.clear()
+                _YDL_BEHAVIOR.update({
+                    "infos": [{"id": "802", "formats": []}],
+                    "ret": 0,
+                })
+                n_e2e_fail = plat.download("u_e2e_fail", db)
+                inc_e2e_fail = plat.last_incomplete
+                check(
+                    n_e2e_ok == 1
+                    and inc_e2e_ok == ""
+                    and n_e2e_fail == 0
+                    and inc_e2e_fail != "",
+                    "8h. download() end-to-end registers 1 saved photo with last_incomplete == '' and sets last_incomplete on failure",
+                )
+
+                # i. _profile_gone_reason
+                cmds.clear()
+                profile_mode["mode"] = "gone"
+                gone_reason = plat._profile_gone_reason("u")
+                gone_cmd = cmds[-1] if cmds else []
+
+                profile_mode["mode"] = "empty"
+                empty_reason = plat._profile_gone_reason("u")
+
+                profile_mode["mode"] = "timeout"
+                timeout_reason = plat._profile_gone_reason("u")
+
+                check(
+                    bool(gone_reason)
+                    and empty_reason == ""
+                    and timeout_reason == ""
+                    and "--simulate" in gone_cmd
+                    and "--download-archive" not in gone_cmd,
+                    "8i. _profile_gone_reason detects gone stderr, returns '' on empty/timeout, and uses --simulate without --download-archive",
+                )
+            finally:
+                db.close()
+    finally:
+        _YDL_OPTS.clear()
+        _YDL_URLS.clear()
+        _YDL_BEHAVIOR.clear()
+        yt_dlp.YoutubeDL = orig_ydl
+        ap.subprocess.run = orig_run
+        ap.time.sleep = orig_sleep
 
 
 def _test_orchestrator_archive_user() -> None:
@@ -797,6 +1167,7 @@ def _run_tests() -> None:
     _test_classifier_table()
     _test_x_platform()
     _test_tiktok_platform()
+    _test_tiktok_photos()
     _test_orchestrator_archive_user()
     _test_lane_fairness()
 

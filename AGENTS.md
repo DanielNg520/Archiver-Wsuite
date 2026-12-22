@@ -3,7 +3,6 @@
 Single agent doc for this repo. Read first. Traps: `CLAUDE.md`. Architecture: `README.md`. Code map: `DESIGN.md`.
 
 ## Findings
-- F48 [medium · 92 · 2026-12-14→2026-12-21] TikTok photo pass (`_download_photo_posts`): 92 of 125 runs hit the 10-minute limit (verified); older photos probably never fetched (suspected).
 - F39 [medium · 2 · 2026-12-04→2026-12-04] `recorder record` (bot `/record`): hung hours after `InstanceLock`, before `tiktok.lock`; cause unknown (verified). Next time: `kill -USR1 <pid>`, read `~/.local/log/record/<handle>.log`.
 
 ## Commands
@@ -56,6 +55,10 @@ Single agent doc for this repo. Read first. Traps: `CLAUDE.md`. Architecture: `R
 - Meta `open_walk:<platform>:<user>` (`<cutoff>:<count>`) is written before each walk and cleared on completion; `_compute_date_min` never passes the held cutoff.
 - `partial` counts as success for the loop exit code and the Instagram daily cycle; the daily report lists the user as failed.
 - TikTok walks skip bad videos and stop after 10 failures; permanently unavailable videos never make a walk incomplete (`_classify_ytdlp_errors`).
+- TikTok photo posts: yt-dlp's `match_filter` collects audio-only posts and skips them; gallery-dl then fetches each by its own URL (300s limit, stops after 3 straight failures).
+- A photo post enters the yt-dlp archive only once its images are saved; a failed one makes the walk incomplete, a removed one does not.
+- Trap: yt-dlp profile entries carry `timestamp`, not `upload_date`, so `daterange` alone opens every old unarchived post; the `match_filter` applies the cutoff first.
+- Seam: a photo post that keeps failing for an unrecognised reason holds that user's cutoff back.
 - A held TikTok recorder lock skips the download and advances no checkpoint.
 - Seam: after 3 open X walks the early stop returns, so a gap can remain; `run --full-history` resets the count.
 - Seam: Instagram hybrid silently skips an image whose download returns HTTP 400 or higher; the post stays unarchived for the next walk.
