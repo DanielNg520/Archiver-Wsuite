@@ -19,6 +19,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 import gallery_dl.config
+import gallery_dl.exception
 import gallery_dl.job
 import yt_dlp
 
@@ -30,6 +31,7 @@ if str(_repo / "archiver") not in sys.path:
 
 from core import ItemStore, PolicyStore                        # noqa: E402
 import core.quarantine as q                                    # noqa: E402
+import core.store                                              # noqa: E402
 from archiver.config import Pacing                             # noqa: E402
 from archiver.orchestrator import Archiver                     # noqa: E402
 import archiver.orchestrator as orch                           # noqa: E402
@@ -49,10 +51,13 @@ _checks = 0
 _X_CALLS: list[str] = []
 _X_SKIP_CFG: list[object] = []
 _X_STATUS_MAP: dict[str, int | None] = {}
+_X_NO_POST: set[str] = set()
+_X_AUTH_ERR: set[str] = set()
 
 _YDL_OPTS: list[dict] = []
 _YDL_URLS: list[list[str]] = []
 _YDL_BEHAVIOR: dict[str, object] = {}
+_YDL_OPENED: list[str] = []
 
 
 def check(cond: bool, label: str) -> None:
@@ -173,10 +178,15 @@ def _tmp_archiver(
 class _FakeDownloadJob:
     def __init__(self, url: str) -> None:
         self.url = url
+        self.pathfmt: object | None = None
         _X_CALLS.append(url)
         _X_SKIP_CFG.append(gallery_dl.config.get(("extractor", "twitter"), "skip"))
 
     def run(self) -> int | None:
+        if not any(self.url.endswith(suffix) for suffix in _X_NO_POST):
+            self.pathfmt = object()
+        if any(self.url.endswith(suffix) for suffix in _X_AUTH_ERR):
+            raise gallery_dl.exception.AuthenticationError("auth failed")
         for suffix, code in _X_STATUS_MAP.items():
             if self.url.endswith(suffix):
                 return code
@@ -206,6 +216,19 @@ class _FakeYoutubeDL:
             for info in infos:
                 match_filter(info, incomplete=False)
         logger = self.opts.get("logger")
+        entries = _YDL_BEHAVIOR.get("entries")
+        if isinstance(entries, (list, tuple)):
+            for info, err in entries:
+                if callable(match_filter) and isinstance(
+                    match_filter(info, incomplete=True), str
+                ):
+                    continue
+                _YDL_OPENED.append(info["id"])
+                if err is not None:
+                    if logger is not None:
+                        logger.error(err)
+                elif callable(match_filter):
+                    match_filter(info, incomplete=False)
         errors = _YDL_BEHAVIOR.get("errors", ())
         if isinstance(errors, (list, tuple)) and logger is not None:
             for msg in errors:
@@ -401,7 +424,6 @@ def _test_classifier_table() -> None:
     )
 
     permanent_msgs = [
-        "ERROR: [TikTok] 7300000000000000002: Video not available, status code 10204",
         "ERROR: [TikTok] 7300000000000000003: Your IP address is blocked from accessing this post",
         "ERROR: [TikTok] 7300000000000000004: You do not have permission to view this post",
         "ERROR: [TikTok] alice: This account does not have any videos posted",
@@ -460,6 +482,15 @@ def _test_classifier_table() -> None:
         "3h. per-video 403 paired with 'Skipping the remaining entries' is auth failure",
     )
 
+    for code in (100001, 10204):
+        res_sc = ap._classify_ytdlp_errors([
+            f"ERROR: [TikTok] 7300000000000000002: Video not available, status code {code}",
+        ])
+        check(
+            res_sc[0] is False and res_sc[1] == "" and bool(res_sc[2]),
+            f"3i.{code} status code {code} is incomplete without auth or gone",
+        )
+
 
 def _test_x_platform() -> None:
     orig_download_job = gallery_dl.job.DownloadJob
@@ -469,7 +500,17 @@ def _test_x_platform() -> None:
             tmp = Path(td)
             cfg = _make_x_config(
                 tmp,
-                ("u_media", "u_replies", "u_none", "u_abort", "u_full_abort"),
+                (
+                    "u_media",
+                    "u_replies",
+                    "u_none",
+                    "u_abort",
+                    "u_full_abort",
+                    "u_auth_abort",
+                    "u_nopost_abort",
+                    "u_auth_first",
+                    "u_auth_reached",
+                ),
                 abort_after=20,
                 deep_walk_days=30,
             )
@@ -559,12 +600,151 @@ def _test_x_platform() -> None:
                     full_skips == [None, None, None, None, "abort:20"],
                     "4h. brand-new X user failing 5 times on /media gives skip [None, None, None, None, 'abort:20']",
                 )
+
+                for u in ("u_auth_abort", "u_nopost_abort", "u_auth_first", "u_auth_reached"):
+                    db.mark_full_history_done("x", u)
+                    db.set_last_run("x", u, datetime(2026, 1, 10, tzinfo=timezone.utc))
+                    db.meta_set(f"x_deepwalk:{u}", str(int(time.time()) + 30 * 86400))
+
+                _X_CALLS.clear()
+                _X_SKIP_CFG.clear()
+                _X_STATUS_MAP.clear()
+                _X_NO_POST.clear()
+                _X_AUTH_ERR.clear()
+                _X_STATUS_MAP.update({"/media": 4, "/with_replies": 0})
+                plat.download("u_auth_abort", db)
+                skip_auth_1 = _X_SKIP_CFG[0]
+                auth_key = core.store.open_walk_key("x", "u_auth_abort")
+                m_auth_1 = db.meta_get(auth_key)
+                _X_AUTH_ERR.add("/media")
+                _X_NO_POST.add("/media")
+                auth_raised = 0
+                auth_markers_same = True
+                for _ in range(5):
+                    _X_CALLS.clear()
+                    _X_SKIP_CFG.clear()
+                    try:
+                        plat.download("u_auth_abort", db)
+                    except AuthError:
+                        auth_raised += 1
+                    if db.meta_get(auth_key) != m_auth_1:
+                        auth_markers_same = False
+                _X_AUTH_ERR.clear()
+                _X_NO_POST.clear()
+                _X_CALLS.clear()
+                _X_SKIP_CFG.clear()
+                plat.download("u_auth_abort", db)
+                skip_after_auth = _X_SKIP_CFG[0]
+                m_auth_2 = db.meta_get(auth_key)
+                assert m_auth_1 is not None and m_auth_2 is not None
+                cutoff_auth_1 = m_auth_1.rsplit(":", 1)[0]
+                check(
+                    skip_auth_1 == "abort:20"
+                    and m_auth_1.endswith(":1")
+                    and auth_raised == 5
+                    and auth_markers_same
+                    and skip_after_auth is None
+                    and m_auth_2 == f"{cutoff_auth_1}:2",
+                    "4i. 5 auth-failing walks leave open_walk count and cutoff unchanged; next partial walk has skip None",
+                )
+
+                _X_CALLS.clear()
+                _X_SKIP_CFG.clear()
+                _X_STATUS_MAP.clear()
+                _X_NO_POST.clear()
+                _X_AUTH_ERR.clear()
+                _X_STATUS_MAP.update({"/media": 4, "/with_replies": 0})
+                plat.download("u_nopost_abort", db)
+                skip_np_1 = _X_SKIP_CFG[0]
+                np_key = core.store.open_walk_key("x", "u_nopost_abort")
+                m_np_1 = db.meta_get(np_key)
+                _X_NO_POST.update({"/media", "/with_replies"})
+                np_markers_same = True
+                for _ in range(5):
+                    _X_CALLS.clear()
+                    _X_SKIP_CFG.clear()
+                    plat.download("u_nopost_abort", db)
+                    if db.meta_get(np_key) != m_np_1:
+                        np_markers_same = False
+                _X_NO_POST.clear()
+                _X_CALLS.clear()
+                _X_SKIP_CFG.clear()
+                plat.download("u_nopost_abort", db)
+                skip_after_np = _X_SKIP_CFG[0]
+                m_np_2 = db.meta_get(np_key)
+                assert m_np_1 is not None and m_np_2 is not None
+                cutoff_np_1 = m_np_1.rsplit(":", 1)[0]
+                check(
+                    skip_np_1 == "abort:20"
+                    and m_np_1.endswith(":1")
+                    and np_markers_same
+                    and skip_after_np is None
+                    and m_np_2 == f"{cutoff_np_1}:2",
+                    "4j. 5 no-post status-4 walks leave open_walk count and cutoff unchanged; next partial walk has skip None",
+                )
+
+                _X_CALLS.clear()
+                _X_SKIP_CFG.clear()
+                _X_STATUS_MAP.clear()
+                _X_NO_POST.clear()
+                _X_AUTH_ERR.clear()
+                _X_STATUS_MAP.update({"/media": 4, "/with_replies": 0})
+                _X_AUTH_ERR.add("/media")
+                _X_NO_POST.add("/media")
+                first_key = core.store.open_walk_key("x", "u_auth_first")
+                first_auth_raised = False
+                try:
+                    plat.download("u_auth_first", db)
+                except AuthError:
+                    first_auth_raised = True
+                m_first_1 = db.meta_get(first_key)
+                _X_AUTH_ERR.clear()
+                _X_NO_POST.clear()
+                _X_CALLS.clear()
+                _X_SKIP_CFG.clear()
+                plat.download("u_auth_first", db)
+                skip_first_next = _X_SKIP_CFG[0]
+                m_first_2 = db.meta_get(first_key)
+                assert m_first_1 is not None and m_first_2 is not None
+                cutoff_first_1 = m_first_1.rsplit(":", 1)[0]
+                check(
+                    first_auth_raised
+                    and m_first_1.endswith(":1")
+                    and skip_first_next is None
+                    and m_first_2 == f"{cutoff_first_1}:2",
+                    "4k. first walk failing on auth leaves count 1 and cutoff set; next walk has skip None with unchanged cutoff",
+                )
+
+                _X_CALLS.clear()
+                _X_SKIP_CFG.clear()
+                _X_STATUS_MAP.clear()
+                _X_NO_POST.clear()
+                _X_AUTH_ERR.clear()
+                _X_STATUS_MAP.update({"/media": 4, "/with_replies": 0})
+                reached_cfg: list[object] = []
+                for _ in range(5):
+                    _X_CALLS.clear()
+                    _X_SKIP_CFG.clear()
+                    _X_NO_POST.clear()
+                    _X_AUTH_ERR.clear()
+                    _X_AUTH_ERR.add("/media")
+                    try:
+                        plat.download("u_auth_reached", db)
+                    except AuthError:
+                        pass
+                    reached_cfg.append(_X_SKIP_CFG[0])
+                check(
+                    reached_cfg == ["abort:20", None, None, None, "abort:20"],
+                    "4l. 5 walks that reach a post and then fail auth still count, so early stop returns on the fifth",
+                )
             finally:
                 db.close()
     finally:
         _X_CALLS.clear()
         _X_SKIP_CFG.clear()
         _X_STATUS_MAP.clear()
+        _X_NO_POST.clear()
+        _X_AUTH_ERR.clear()
         gallery_dl.config.clear()
         gallery_dl.job.DownloadJob = orig_download_job
 
@@ -577,7 +757,20 @@ def _test_tiktok_platform() -> None:
             tmp = Path(td)
             cfg = _make_tiktok_config(
                 tmp,
-                ("tt_trans", "tt_perm", "tt_auth", "tt_gone"),
+                (
+                    "tt_trans",
+                    "tt_perm",
+                    "tt_auth",
+                    "tt_gone",
+                    "tt_perm12",
+                    "tt_sc100001",
+                    "tt_dns12",
+                    "tt_perm35",
+                    "tt_perm_reset",
+                    "tt_cutoff_err",
+                    "tt_block12",
+                    "tt_block9",
+                ),
             )
             db = ItemStore.open(str(tmp / "tiktok.db"))
             try:
@@ -599,7 +792,7 @@ def _test_tiktok_platform() -> None:
                     opts1 = _YDL_OPTS[0] if _YDL_OPTS else {}
                     check(
                         opts1.get("ignoreerrors") == "only_download"
-                        and opts1.get("skip_playlist_after_errors") == 10
+                        and "skip_playlist_after_errors" not in opts1
                         and _YDL_URLS[0] == ["https://www.tiktok.com/@tt_trans"]
                         and n1 == 1
                         and plat.last_incomplete != "",
@@ -611,7 +804,7 @@ def _test_tiktok_platform() -> None:
                     _YDL_BEHAVIOR.clear()
                     _YDL_BEHAVIOR.update({
                         "errors": [
-                            "ERROR: [TikTok] 7300000000000000003: Video not available, status code 10204",
+                            "ERROR: [TikTok] 7300000000000000003: You do not have permission to view this post",
                         ],
                         "ret": 1,
                     })
@@ -691,6 +884,212 @@ def _test_tiktok_platform() -> None:
                         )
                     finally:
                         plat._profile_gone_reason = orig_gone
+
+                    _YDL_OPENED.clear()
+                    _YDL_BEHAVIOR.clear()
+                    _YDL_BEHAVIOR.update({
+                        "entries": [
+                            (
+                                {"id": f"p12_{i}"},
+                                f"ERROR: [TikTok] p12_{i}: You do not have permission to view this post",
+                            )
+                            for i in range(12)
+                        ]
+                        + [({"id": "p12_good", "formats": [{"vcodec": "h264"}]}, None)],
+                    })
+                    plat.download("tt_perm12", db)
+                    check(
+                        len(_YDL_OPENED) == 13 and plat.last_incomplete == "",
+                        "5h. 12 permanent errors then a good video opens all 13 and is complete",
+                    )
+
+                    _YDL_OPENED.clear()
+                    _YDL_BEHAVIOR.clear()
+                    _YDL_BEHAVIOR.update({
+                        "entries": [
+                            (
+                                {"id": "sc100001_1"},
+                                "ERROR: [TikTok] sc100001_1: Video not available, status code 100001",
+                            ),
+                        ],
+                    })
+                    plat.download("tt_sc100001", db)
+                    check(
+                        plat.last_incomplete != "",
+                        "5i. status code 100001 marks walk incomplete",
+                    )
+
+                    _YDL_OPENED.clear()
+                    _YDL_BEHAVIOR.clear()
+                    _YDL_BEHAVIOR.update({
+                        "entries": [
+                            (
+                                {"id": f"dns_{i}"},
+                                f"ERROR: [TikTok] dns_{i}: Unable to download webpage: [Errno -2] Name or service not known",
+                            )
+                            for i in range(12)
+                        ]
+                        + [({"id": "dns_good", "formats": [{"vcodec": "h264"}]}, None)],
+                    })
+                    raised_dns = False
+                    try:
+                        plat.download("tt_dns12", db)
+                    except Exception:
+                        raised_dns = True
+                    check(
+                        not raised_dns
+                        and len(_YDL_OPENED) == 10
+                        and plat.last_incomplete != "",
+                        "5j. 12 DNS errors then a good video opens exactly 10, is incomplete, and raises no exception",
+                    )
+
+                    _YDL_OPENED.clear()
+                    _YDL_BEHAVIOR.clear()
+                    _YDL_BEHAVIOR.update({
+                        "entries": [
+                            (
+                                {"id": f"perm35_{i}"},
+                                f"ERROR: [TikTok] perm35_{i}: "
+                                + (
+                                    "You do not have permission to view this post"
+                                    if i % 2 == 0
+                                    else "Your IP address is blocked from accessing this post"
+                                ),
+                            )
+                            for i in range(35)
+                        ]
+                        + [({"id": "perm35_good", "formats": [{"vcodec": "h264"}]}, None)],
+                    })
+                    raised_perm_auth = False
+                    try:
+                        plat.download("tt_perm35", db)
+                    except AuthError:
+                        raised_perm_auth = True
+                    check(
+                        not raised_perm_auth
+                        and len(_YDL_OPENED) == 30
+                        and plat.last_incomplete != "",
+                        "5k. 35 permission/IP-block errors then a good video opens exactly 30, is incomplete, and raises no AuthError",
+                    )
+
+                    _YDL_OPENED.clear()
+                    _YDL_BEHAVIOR.clear()
+                    _YDL_BEHAVIOR.update({
+                        "entries": [
+                            (
+                                {"id": f"pr1_{i}"},
+                                f"ERROR: [TikTok] pr1_{i}: You do not have permission to view this post",
+                            )
+                            for i in range(20)
+                        ]
+                        + [({"id": "pr_mid", "formats": [{"vcodec": "h264"}]}, None)]
+                        + [
+                            (
+                                {"id": f"pr2_{i}"},
+                                f"ERROR: [TikTok] pr2_{i}: You do not have permission to view this post",
+                            )
+                            for i in range(20)
+                        ]
+                        + [({"id": "pr_end", "formats": [{"vcodec": "h264"}]}, None)],
+                    })
+                    plat.download("tt_perm_reset", db)
+                    check(
+                        len(_YDL_OPENED) == 42 and plat.last_incomplete == "",
+                        "5l. 20 permanent, good, 20 permanent, good opens all 42 and is complete",
+                    )
+
+                    _YDL_OPENED.clear()
+                    _YDL_BEHAVIOR.clear()
+                    _YDL_BEHAVIOR.update({
+                        "entries": [
+                            (
+                                {"id": f"block12_{i}"},
+                                "ERROR: [TikTok] block12_"
+                                + f"{i}: You do not have permission to view this post",
+                            )
+                            for i in range(12)
+                        ],
+                    })
+                    raised_block12 = False
+                    try:
+                        plat.download("tt_block12", db)
+                    except AuthError:
+                        raised_block12 = True
+                    check(
+                        len(_YDL_OPENED) == 12
+                        and plat.last_incomplete != ""
+                        and not raised_block12,
+                        "5n. 12 permission errors only opens all 12, marks incomplete, and raises no AuthError",
+                    )
+
+                    _YDL_OPENED.clear()
+                    _YDL_BEHAVIOR.clear()
+                    _YDL_BEHAVIOR.update({
+                        "entries": [
+                            (
+                                {"id": f"block9_{i}"},
+                                "ERROR: [TikTok] block9_"
+                                + f"{i}: You do not have permission to view this post",
+                            )
+                            for i in range(9)
+                        ],
+                    })
+                    plat.download("tt_block9", db)
+                    check(
+                        plat.last_incomplete == "",
+                        "5o. 9 permission errors only leaves last_incomplete empty",
+                    )
+
+                    _YDL_OPENED.clear()
+                    _YDL_BEHAVIOR.clear()
+                    _YDL_BEHAVIOR.update({
+                        "entries": [
+                            ({"id": "good_late"}, None),
+                        ]
+                        + [
+                            (
+                                {"id": f"blocklate_{i}"},
+                                "ERROR: [TikTok] blocklate_"
+                                + f"{i}: You do not have permission to view this post",
+                            )
+                            for i in range(35)
+                        ],
+                    })
+                    plat.download("tt_block_late", db)
+                    check(
+                        "Skipping the remaining entries" in plat.last_incomplete
+                        and len(_YDL_OPENED) == 31,
+                        "5p. good entry then 35 permission errors opens 31 and marks incomplete",
+                    )
+
+                    collected_cutoff: list[str] = []
+                    opts_cutoff = plat._build_ydl_opts(
+                        plat.download_root("tt_cutoff_err"),
+                        "20261217",
+                        "tt_cutoff_err",
+                        collected_cutoff,
+                    )
+                    mf_cutoff = opts_cutoff["match_filter"]
+                    logger_cutoff = opts_cutoff["logger"]
+                    for i in range(10):
+                        logger_cutoff.error(
+                            f"ERROR: [TikTok] cut_{i}: Unable to download webpage: [Errno -2] Name or service not known"
+                        )
+                    r_cut1 = mf_cutoff(
+                        {"id": "cut_old1", "timestamp": 1797379200}, incomplete=True
+                    )
+                    r_cut2 = mf_cutoff(
+                        {"id": "cut_old2", "timestamp": 1797379200}, incomplete=True
+                    )
+                    check(
+                        isinstance(r_cut1, str)
+                        and isinstance(r_cut2, str)
+                        and not any(
+                            "Skipping the remaining entries" in e
+                            for e in logger_cutoff.errors
+                        ),
+                        "5m. date cutoff rejects old entries after 10 DNS errors without logging 'Skipping the remaining entries'",
+                    )
                 finally:
                     plat._download_photo_posts = orig_photos
             finally:
@@ -699,6 +1098,7 @@ def _test_tiktok_platform() -> None:
         _YDL_OPTS.clear()
         _YDL_URLS.clear()
         _YDL_BEHAVIOR.clear()
+        _YDL_OPENED.clear()
         yt_dlp.YoutubeDL = orig_ydl
 
 
@@ -761,6 +1161,13 @@ def _test_tiktok_photos() -> None:
                     stdout="",
                     stderr=f"[tiktok][error] https://www.tiktok.com/@u/video/{post_id}: Requested post not available\n",
                 )
+            if action == "status":
+                return subprocess.CompletedProcess(
+                    cmd_list,
+                    0,
+                    stdout="",
+                    stderr=f"[tiktok][error] https://www.tiktok.com/@u/video/{post_id}: Received unknown error code 100001 ('x')\n",
+                )
             if action == "timeout":
                 raise subprocess.TimeoutExpired(cmd_list, kwargs.get("timeout", 300))
             return subprocess.CompletedProcess(cmd_list, 0, stdout="", stderr="")
@@ -795,6 +1202,11 @@ def _test_tiktok_photos() -> None:
                     "u_sleep",
                     "u_e2e_ok",
                     "u_e2e_fail",
+                    "u_noncount",
+                    "u_noreset",
+                    "u_e2e_nothing",
+                    "u_uncounted",
+                    "u_uncounted_reset",
                     "u",
                 ),
             )
@@ -928,10 +1340,91 @@ def _test_tiktok_photos() -> None:
                 )
                 check(
                     res_gone == ""
-                    and res_nothing == ""
+                    and "402" in res_nothing
+                    and "nothing saved" in res_nothing
                     and "401" not in txt_skip
                     and "402" not in txt_skip,
-                    "8d. gone and nothing photo posts return '' and are not recorded",
+                    "8d. gone returns '' and nothing returns reason with id and 'nothing saved'; neither is recorded",
+                )
+
+                # d2. non-counting failures do not trigger 3-failure stop
+                noncount_seq = [
+                    ("411", "nothing"),
+                    ("412", "status"),
+                    ("413", "nothing"),
+                    ("414", "status"),
+                    ("415", "nothing"),
+                    ("416", "save"),
+                ]
+                for pid, act in noncount_seq:
+                    actions[pid] = act
+                cmds.clear()
+                res_noncount = plat._download_photo_posts(
+                    "u_noncount",
+                    plat.download_root("u_noncount"),
+                    [pid for pid, _ in noncount_seq],
+                )
+                txt_noncount = plat.archive_path("u_noncount").read_text(encoding="utf-8")
+                check(
+                    len(cmds) == 6
+                    and "tiktok 416" in txt_noncount
+                    and bool(res_noncount),
+                    "8d2. nothing/status sequence runs all 6 ids, records saved id, and returns non-empty reason",
+                )
+
+                # d3. non-counting failures do not reset consecutive-failure counter
+                noreset_seq = [
+                    ("421", "fail"),
+                    ("422", "nothing"),
+                    ("423", "fail"),
+                    ("424", "status"),
+                    ("425", "fail"),
+                    ("426", "save"),
+                ]
+                for pid, act in noreset_seq:
+                    actions[pid] = act
+                cmds.clear()
+                res_noreset = plat._download_photo_posts(
+                    "u_noreset",
+                    plat.download_root("u_noreset"),
+                    [pid for pid, _ in noreset_seq],
+                )
+                check(
+                    len(cmds) == 5 and bool(res_noreset),
+                    "8d3. fail-nothing-fail-status-fail-save stops after 5 calls (non-counting failures do not reset counter)",
+                )
+
+                # d4. uncounted-failure cap (30) and reset on save
+                uncounted_ids = [str(90001 + i) for i in range(35)]
+                for pid in uncounted_ids:
+                    actions[pid] = "nothing"
+                cmds.clear()
+                plat._download_photo_posts(
+                    "u_uncounted",
+                    plat.download_root("u_uncounted"),
+                    uncounted_ids,
+                )
+                check(
+                    len(cmds) == 30,
+                    "8d4. 35 nothing ids stop at exactly 30 calls",
+                )
+
+                uncounted_reset_ids = (
+                    [str(90101 + i) for i in range(20)]
+                    + ["90150"]
+                    + [str(90151 + i) for i in range(20)]
+                )
+                for pid in uncounted_reset_ids:
+                    actions[pid] = "save" if pid == "90150" else "nothing"
+                cmds.clear()
+                plat._download_photo_posts(
+                    "u_uncounted_reset",
+                    plat.download_root("u_uncounted_reset"),
+                    uncounted_reset_ids,
+                )
+                check(
+                    len(cmds) == 41,
+                    "8d4b. 20 nothing, one save, 20 nothing runs all 41 calls",
                 )
 
                 # e. consecutive-failure cap and reset on save
@@ -1018,6 +1511,22 @@ def _test_tiktok_photos() -> None:
                     "8h. download() end-to-end registers 1 saved photo with last_incomplete == '' and sets last_incomplete on failure",
                 )
 
+                # h2. F50 full-path check: empty formats with gallery-dl action "nothing"
+                actions["803"] = "nothing"
+                _YDL_OPTS.clear()
+                _YDL_URLS.clear()
+                _YDL_BEHAVIOR.clear()
+                _YDL_BEHAVIOR.update({
+                    "infos": [{"id": "803", "formats": []}],
+                    "ret": 0,
+                })
+                n_e2e_nothing = plat.download("u_e2e_nothing", db)
+                inc_e2e_nothing = plat.last_incomplete
+                check(
+                    n_e2e_nothing == 0 and inc_e2e_nothing != "",
+                    "8h2. download() end-to-end with empty-format post returning nothing sets last_incomplete != ''",
+                )
+
                 # i. _profile_gone_reason
                 cmds.clear()
                 profile_mode["mode"] = "gone"
@@ -1044,6 +1553,7 @@ def _test_tiktok_photos() -> None:
         _YDL_OPTS.clear()
         _YDL_URLS.clear()
         _YDL_BEHAVIOR.clear()
+        _YDL_OPENED.clear()
         yt_dlp.YoutubeDL = orig_ydl
         ap.subprocess.run = orig_run
         ap.time.sleep = orig_sleep

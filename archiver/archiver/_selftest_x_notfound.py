@@ -98,9 +98,11 @@ def _make_x_config(tmp: Path, users: tuple[str, ...]) -> types.SimpleNamespace:
 class _FakeDownloadJob:
     def __init__(self, url: str) -> None:
         self.url = url
+        self.pathfmt = None
 
     def run(self) -> None:
         global _FAKE_MEDIA_SEQ
+        self.pathfmt = object()
         parts = urlparse(self.url).path.strip("/").split("/")
         username = parts[0] if parts else ""
         spec = _FAKE_BEHAVIORS.get(username, {})

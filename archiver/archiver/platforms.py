@@ -70,6 +70,7 @@ from core.account_gone import (
     ACCOUNT_GONE_SIGNALS as _ACCOUNT_GONE_SIGNALS,
     match_account_gone as _match_account_gone,
 )
+from core.store import open_walk_key
 
 
 # ── Status types ──────────────────────────────────────────────────────────────
@@ -647,7 +648,9 @@ class XPlatform(Platform):
         # (date_min_ts is None, prior_open == 0) and up to _MAX_RESUME_WALKS
         # resume attempts on any walk kind; re-enable abort:N once
         # prior_open exceeds _MAX_RESUME_WALKS so a persistently failing user
-        # cannot trigger unbounded full walks every cycle.
+        # cannot trigger unbounded full walks every cycle. Walk attempts that
+        # fetched nothing give their count back, so they never eat the resume
+        # budget.
         if pace.abort_after > 0 and (
             prior_open > self._MAX_RESUME_WALKS
             or (date_min_ts is not None and prior_open == 0)
@@ -657,12 +660,17 @@ class XPlatform(Platform):
         detector = _ExtractorErrorDetector(
             auth_signals=("AuthRequired", "AuthenticationError", "401", "403"))
         failure_reason = ""
+        reached_post = False
 
         def _run(url: str) -> bool:
-            nonlocal failure_reason
+            nonlocal failure_reason, reached_post
             try:
                 job = gallery_dl.job.DownloadJob(url)
-                status = job.run()
+                try:
+                    status = job.run()
+                finally:
+                    if job.pathfmt is not None:
+                        reached_post = True
                 if status:
                     log.warning("  gallery-dl returned non-zero status %s for %s", status, url)
                     if not failure_reason:
@@ -724,6 +732,12 @@ class XPlatform(Platform):
                         )
                 else:
                     log.info("  replies deep walk not due for @%s", username)
+
+        # Auth signals like "401"/"403" can match inside tweet ids, so an auth
+        # flag alone must not lift the resume limit; expired cookies fail before
+        # any post, so they stay covered by not reached_post.
+        if not reached_post:
+            _give_back_walk(db, self.name, username)
 
         # Auth failure takes precedence: it's recoverable, so never retire an
         # account when the real problem is our own expired cookies.
@@ -797,11 +811,13 @@ class XPlatform(Platform):
 
 _GDL_POST_TIMEOUT = 300
 _GDL_MAX_CONSECUTIVE_FAILURES = 3
+_GDL_MAX_UNCOUNTED_FAILURES = 30
 _TIKTOK_POST_GONE_SIGNALS = (
     "requested post not available",
     "region locked",
     "login required to access this post",
 )
+_TIKTOK_ERROR_STATUS_SIGNAL = "received unknown error code"
 
 
 def _in_photo_archive(archive_path: Path, post_id: str) -> bool:
@@ -941,6 +957,8 @@ class TikTokPlatform(Platform):
                 ret = ydl.download([profile_url])
                 if ret:
                     log.warning("  yt-dlp returned non-zero exit code: %s", ret)
+        except yt_dlp.utils.DownloadCancelled as e:
+            log.info("  yt-dlp walk stopped: %s", e)
         except yt_dlp.utils.DownloadError as e:
             _record_exc(e)
             log.error("  yt-dlp DownloadError: %s", e)
@@ -951,6 +969,16 @@ class TikTokPlatform(Platform):
         auth_failed, account_gone, incomplete_reason = _classify_ytdlp_errors(
             yt_logger.errors
         )
+
+        if not incomplete_reason and yt_logger.last_success_len is None:
+            permanent_count = sum(
+                1 for m in yt_logger.errors if _is_permanent_ytdlp_error(m)
+            )
+            if permanent_count >= _TIKTOK_WALK_IP_BLOCK_PERMANENT_ERRORS:
+                incomplete_reason = (
+                    f"{permanent_count} permanent errors and no post extracted; "
+                    "IP block suspected"
+                )
 
         if auth_failed:
             raise AuthError("TikTok auth appears expired (yt-dlp reported login failure).")
@@ -970,8 +998,10 @@ class TikTokPlatform(Platform):
     def _build_ydl_opts(self, user_dir: Path, date_after: str | None,
                         username: str, photo_ids: list[str] | None = None) -> dict:
         from yt_dlp.networking.impersonate import ImpersonateTarget
+        from yt_dlp.utils import DownloadCancelled
 
         collected = photo_ids if photo_ids is not None else []
+        walk_logger = _YtdlpLogger()
 
         def _match_filter(info_dict: dict, *, incomplete: bool = False) -> str | None:
             if incomplete:
@@ -980,7 +1010,28 @@ class TikTokPlatform(Platform):
                     ts = info_dict.get("timestamp")
                     if ts is not None and _ts_to_date_str(ts) < date_after:
                         return f"Post older than {date_after}"
+                errors = walk_logger.errors
+                non_permanent = sum(
+                    1 for m in errors if not _is_permanent_ytdlp_error(m)
+                )
+                last_success_len = walk_logger.last_success_len or 0
+                permanent_since_extract = sum(
+                    1 for m in errors[last_success_len:]
+                    if _is_permanent_ytdlp_error(m)
+                )
+                reason = ""
+                if non_permanent >= _TIKTOK_WALK_MAX_NON_PERMANENT_ERRORS:
+                    reason = f"{non_permanent} non-permanent errors"
+                elif permanent_since_extract >= _TIKTOK_WALK_MAX_PERMANENT_ERRORS_WITHOUT_EXTRACT:
+                    reason = (
+                        f"{permanent_since_extract} permanent errors "
+                        "without a post extracted in between"
+                    )
+                if reason:
+                    walk_logger.error(f"Skipping the remaining entries: {reason}")
+                    raise DownloadCancelled(reason)
                 return None
+            walk_logger.last_success_len = len(walk_logger.errors)
             formats = info_dict.get("formats") or []
             if not formats or all(f.get("vcodec") == "none" for f in formats):
                 post_id = info_dict.get("id")
@@ -1012,10 +1063,9 @@ class TikTokPlatform(Platform):
             # Photo posts may have no video formats; keep the walk alive so
             # match_filter can collect their IDs and skip them cleanly.
             "ignore_no_formats_error": True,
-            # Skip individual bad videos without aborting the walk, but stop
-            # early when an outage causes too many total failures in one walk.
+            # Skip individual bad videos without aborting the walk; the walk
+            # stops itself from match_filter once too many failures accumulate.
             "ignoreerrors":                 "only_download",
-            "skip_playlist_after_errors":   10,
             # Tell yt-dlp about its archive — same one we seed during reconcile.
             "download_archive":    str(self.archive_path(username)),
             # Pace from TikTok's OWN Pacing block, decoupled from the global
@@ -1036,7 +1086,7 @@ class TikTokPlatform(Platform):
             },
             "quiet":         True,
             "no_warnings":   False,
-            "logger":        _YtdlpLogger(),
+            "logger":        walk_logger,
             "geo_bypass":    True,
             "playlistreverse": False,
             "match_filter":  _match_filter,
@@ -1107,6 +1157,7 @@ class TikTokPlatform(Platform):
 
         saved = 0
         consecutive_failures = 0
+        uncounted_failures = 0
         first_error = ""
 
         for idx, post_id in enumerate(post_ids):
@@ -1115,6 +1166,7 @@ class TikTokPlatform(Platform):
 
             cmd = [*base_cmd, f"https://www.tiktok.com/@{username}/video/{post_id}"]
             fail_reason = ""
+            counts_toward_cap = True
             try:
                 result = subprocess.run(
                     cmd, capture_output=True, text=True,
@@ -1133,24 +1185,36 @@ class TikTokPlatform(Platform):
                     consecutive_failures = 0
                     continue
                 if result.returncode == 0 and "[error]" not in stderr:
-                    consecutive_failures = 0
                     if _in_photo_archive(photo_archive, post_id):
+                        consecutive_failures = 0
+                        uncounted_failures = 0
                         _seed_ytdlp_txt(ytdlp_archive, [f"tiktok {post_id}"])
                         saved += 1
-                    else:
-                        log.debug("  photo %s: nothing to fetch", post_id)
-                    continue
-                fail_reason = _gdl_failure_reason(post_id, result.returncode, stderr)
+                        continue
+                    counts_toward_cap = False
+                    fail_reason = f"photo {post_id}: nothing saved"
+                else:
+                    counts_toward_cap = _TIKTOK_ERROR_STATUS_SIGNAL not in stderr_lower
+                    fail_reason = _gdl_failure_reason(post_id, result.returncode, stderr)
 
             fail_reason = fail_reason[:160]
             log.warning("  %s", fail_reason)
             if not first_error:
                 first_error = fail_reason
-            consecutive_failures += 1
+            if counts_toward_cap:
+                consecutive_failures += 1
+            else:
+                uncounted_failures += 1
             if consecutive_failures >= _GDL_MAX_CONSECUTIVE_FAILURES:
                 log.warning(
                     "  gallery-dl stopped after %d consecutive failures",
                     consecutive_failures,
+                )
+                break
+            if uncounted_failures >= _GDL_MAX_UNCOUNTED_FAILURES:
+                log.warning(
+                    "  gallery-dl stopped after %d uncounted failures",
+                    uncounted_failures,
                 )
                 break
 
@@ -1160,11 +1224,22 @@ class TikTokPlatform(Platform):
 
 
 _PERMANENT_YTDLP_ERRORS = (
-    "video not available, status code",
     "ip address is blocked from accessing this post",
     "do not have permission to view this post",
     "does not have any videos posted",
 )
+# An IP block looks identical to dead posts, so an unbroken run of permanent
+# errors is suspect and the walk stops before opening another entry.
+_TIKTOK_WALK_MAX_NON_PERMANENT_ERRORS = 10
+_TIKTOK_WALK_MAX_PERMANENT_ERRORS_WITHOUT_EXTRACT = 30
+_TIKTOK_WALK_IP_BLOCK_PERMANENT_ERRORS = 10
+
+
+def _is_permanent_ytdlp_error(msg: str) -> bool:
+    low = msg.strip().lower()
+    return any(p in low for p in _PERMANENT_YTDLP_ERRORS)
+
+
 _TIKTOK_VIDEO_ERROR_RE = re.compile(r"\[TikTok\] \d+:")
 _DIGITS_RUN_RE = re.compile(r"\d{6,}")
 _TIKTOK_AUTH_SIGNALS = (
@@ -1181,8 +1256,7 @@ def _classify_ytdlp_errors(errors: list[str]) -> tuple[bool, str, str]:
         stripped = msg.strip()
         if not stripped:
             continue
-        low = stripped.lower()
-        if not any(p in low for p in _PERMANENT_YTDLP_ERRORS):
+        if not _is_permanent_ytdlp_error(stripped):
             incomplete_reason = stripped[:160]
             break
 
@@ -1212,6 +1286,7 @@ class _YtdlpLogger:
 
     def __init__(self):
         self.errors: list[str] = []
+        self.last_success_len: int | None = None
 
     @classmethod
     def _is_expected_photo_message(cls, msg: str) -> bool:
@@ -1526,10 +1601,6 @@ class InstagramPlatform(Platform):
 
 # ── Checkpoint helpers (shared across platforms) ──────────────────────────────
 
-def _open_walk_key(platform: str, username: str) -> str:
-    return f"open_walk:{platform}:{username}"
-
-
 def _parse_open_walk(raw: str | None) -> tuple[int | None, int] | None:
     if not raw:
         return None
@@ -1554,7 +1625,7 @@ def _open_walk(db: "ItemStore", platform: str, username: str,
     because newest posts are sent first and would otherwise move it past
     unfetched ones.
     """
-    key = _open_walk_key(platform, username)
+    key = open_walk_key(platform, username)
     entry = _parse_open_walk(db.meta_get(key))
     prior = entry[1] if entry else 0
     raw_cutoff = "" if cutoff is None else str(cutoff)
@@ -1562,9 +1633,26 @@ def _open_walk(db: "ItemStore", platform: str, username: str,
     return prior
 
 
+def _give_back_walk(db: "ItemStore", platform: str, username: str) -> None:
+    """Return this attempt's count without clearing the marker.
+
+    The marker stays open at the same cutoff; only the count drops back to
+    the prior value. It never drops below 1: count 0 would make the next
+    incremental walk see prior_open == 0, re-enable early stop, and skip
+    the gap that still needs fetching.
+    """
+    key = open_walk_key(platform, username)
+    entry = _parse_open_walk(db.meta_get(key))
+    if entry is None:
+        return
+    cutoff, count = entry
+    raw_cutoff = "" if cutoff is None else str(cutoff)
+    db.meta_set(key, f"{raw_cutoff}:{max(1, count - 1)}")
+
+
 def close_walk(db: "ItemStore", platform: str, username: str) -> None:
     """Clear any open walk marker after a walk finishes cleanly."""
-    key = _open_walk_key(platform, username)
+    key = open_walk_key(platform, username)
     raw = db.meta_get(key)
     if raw:
         db.meta_set(key, "")
@@ -1612,7 +1700,7 @@ def _compute_date_min(db: "ItemStore", platform: str, username: str,
                   if cutoff.tzinfo is None else cutoff.timestamp())
             computed = int(ts)
 
-    open_entry = _parse_open_walk(db.meta_get(_open_walk_key(platform, username)))
+    open_entry = _parse_open_walk(db.meta_get(open_walk_key(platform, username)))
     if open_entry is not None and open_entry[0] is not None:
         open_cutoff = open_entry[0]
         return open_cutoff if computed is None else min(computed, open_cutoff)

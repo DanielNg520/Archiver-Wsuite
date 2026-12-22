@@ -177,6 +177,10 @@ def now_iso() -> str:
     return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
+def open_walk_key(platform: str, username: str) -> str:
+    return f"open_walk:{platform}:{username}"
+
+
 def _age_seconds(iso: str) -> float:
     """Seconds since an item's discovered_at (now_iso format). Used by the
     min-batch flush. A malformed/empty timestamp reads as age 0 (not stale),
@@ -1340,9 +1344,10 @@ class ItemStore:
         return cur.rowcount
 
     def reset_user(self, platform: str, username: str) -> int:
-        """Full wipe: delete the user's item rows + checkpoint so the next
-        run re-downloads and re-sends from scratch. Single table, single
-        delete — no orphaned queue rows left in a second DB."""
+        """Full wipe: delete the user's item rows, checkpoint, and open-walk
+        marker so the next run re-downloads and re-sends from scratch with no
+        leftover resume count. Single table, no orphaned queue rows left in a
+        second DB."""
         cur = self.conn.execute(
             "DELETE FROM items WHERE platform=? AND username=?",
             (platform, username),
@@ -1350,6 +1355,10 @@ class ItemStore:
         self.conn.execute(
             "DELETE FROM checkpoints WHERE platform=? AND username=?",
             (platform, username),
+        )
+        self.conn.execute(
+            "DELETE FROM metadata WHERE key=?",
+            (open_walk_key(platform, username),),
         )
         self._commit()
         return cur.rowcount

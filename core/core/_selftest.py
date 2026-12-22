@@ -13,6 +13,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from core import ItemStore, Status          # noqa: E402
 from core.migrate import migrate            # noqa: E402
+from core.store import open_walk_key       # noqa: E402
 
 OK = "✓"
 
@@ -262,12 +263,17 @@ def main() -> int:
         "nested batch must roll back both levels"
     print(OK, "nested batch folds into outer; rollback discards both levels")
 
-    # reset_user wipes rows + checkpoint.
+    # reset_user wipes rows + checkpoint + reset user's walk-key metadata.
+    s.meta_set(open_walk_key("x", "alice"), "marker")
+    s.meta_set(open_walk_key("x", "bob"), "marker")
     before = s.stats("x", "alice")["total"]
     deleted = s.reset_user("x", "alice")
     assert deleted == before
     assert s.get_checkpoint("x", "alice") is None
-    print(OK, "reset_user wipes rows + checkpoint")
+    assert s.meta_get(open_walk_key("x", "alice")) is None
+    assert s.meta_get(open_walk_key("x", "bob")) == "marker"
+    s.meta_set(open_walk_key("x", "bob"), "")
+    print(OK, "reset_user wipes rows + checkpoint + walk key, leaves other users")
     s.close()
 
     _selftest_sorter(tmp)

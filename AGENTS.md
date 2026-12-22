@@ -3,9 +3,6 @@
 Single agent doc for this repo. Read first. Traps: `CLAUDE.md`. Architecture: `README.md`. Code map: `DESIGN.md`.
 
 ## Findings
-- F49 [high · 1 · 2026-12-22→2026-12-22] `platforms.py` TikTok: 10 dead videos (3 dead photo posts) stop every walk; older posts never tried, cutoff held (verified).
-- F50 [medium · 1 · 2026-12-22→2026-12-22] `platforms.py` `_download_photo_posts`: format-less video post saves nothing, exit 0, walk completes, post lost (verified path; TikTok trigger suspected).
-- F51 [medium · 1 · 2026-12-22→2026-12-22] `platforms.py` `_open_walk`: auth-failed attempts count as resume walks, re-enabling X `abort:N` before the gap is fetched (verified).
 - F39 [medium · 2 · 2026-12-04→2026-12-04] `recorder record` (bot `/record`): hung hours after `InstanceLock`, before `tiktok.lock`; cause unknown (verified). Next time: `kill -USR1 <pid>`, read `~/.local/log/record/<handle>.log`.
 
 ## Commands
@@ -55,15 +52,22 @@ Single agent doc for this repo. Read first. Traps: `CLAUDE.md`. Architecture: `R
 - A run's first not-found also probes once, so early strikes are not deferred; the target persists across runs in meta `x_last_resolved`.
 - `x_last_resolved` is written only when a pass registered new files (proof the profile resolved; a 429 pass is not).
 - `download()` sets `Platform.last_incomplete`; an incomplete walk returns `partial`, keeps the full-history gate open and still advances `last_run`, which is scan order (owner, 2026-12-21).
-- Meta `open_walk:<platform>:<user>` (`<cutoff>:<count>`) is written before each walk and cleared on completion; `_compute_date_min` never passes the held cutoff.
+- Meta `open_walk:<platform>:<user>` (`<cutoff>:<count>`) is written before each walk, cleared on completion and by `reset_user`; `_compute_date_min` never passes the held cutoff.
 - `partial` counts as success for the loop exit code and the Instagram daily cycle; the daily report lists the user as failed.
-- TikTok walks skip bad videos and stop after 10 failures, permanent ones included (F49); test: `archiver._selftest_incomplete_walk`.
-- TikTok photo posts: yt-dlp's `match_filter` collects audio-only posts and skips them; gallery-dl then fetches each by its own URL (300s limit, stops after 3 straight failures).
-- A photo post enters the yt-dlp archive only once its images are saved; a failed one makes the walk incomplete, a removed one does not.
+- TikTok walks skip bad videos; `match_filter` stops the walk at 10 retryable errors, or 30 permanent ones with no post extracted between (IP block looks like dead posts).
+- Trap: TikTok "status code N" errors (100001, 100004) hit live posts (looked up 2026-12-22); never treat them as permanent.
+- A TikTok walk with 10 or more permanent errors and no post extracted is incomplete (suspected IP block); the next walk that extracts a post clears it.
+- Seam: an IP block still passes as dead posts under 10 posts, or under 30 after a live one (`10204`; none in the week to 2026-12-22).
+- Trap: yt-dlp calls `match_filter` on listing entries only for extractors with `_RETURN_TYPE = "video"`; fake extractors in tests need it.
+- TikTok photo posts: yt-dlp's `match_filter` collects audio-only posts and skips them; gallery-dl then fetches each by its own URL (300s limit, stops after 3 failures).
+- A photo post enters the yt-dlp archive only once its images are saved; a failed or empty one makes the walk incomplete, a removed one does not.
+- Empty results and unknown TikTok error codes neither count toward nor reset that 3-failure stop; 30 of them without a save stop the photo pass.
 - Trap: yt-dlp profile entries carry `timestamp`, not `upload_date`, so `daterange` alone opens every old unarchived post; the `match_filter` applies the cutoff first.
-- Seam: a photo post that keeps failing for an unrecognised reason holds that user's cutoff back.
+- Seam: a post that keeps failing with a retryable error holds that user's cutoff back; it costs repeat requests, no loss.
 - A held TikTok recorder lock skips the download and advances no checkpoint.
-- Seam: after 3 open X walks the early stop returns, so a gap can remain; `run --full-history` resets the count.
+- Seam: after 3 X resume walks the early stop returns, so a gap can remain; `run --full-history` resets the count.
+- X walks that reached no post (expired cookies, network down) give their resume count back, never below 1 (`_give_back_walk`).
+- Trap: the X auth flag also matches `401`/`403` inside tweet ids; never use it alone to lift the resume limit.
 - Seam: Instagram hybrid silently skips an image whose download returns HTTP 400 or higher; the post stays unarchived for the next walk.
 - Trap: gallery-dl `job.run()` swallows most errors and returns a nonzero status; always check it.
 - Trap: gallery-dl `/info` on a suspended account returns no error and a bare `{category, subcategory}` dict; never treat any data as alive.

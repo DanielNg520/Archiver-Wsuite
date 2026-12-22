@@ -89,6 +89,7 @@ def _make_x_config(
 class _FakeDownloadJob:
     def __init__(self, url: str) -> None:
         self.url = url
+        self.pathfmt = None
         CALLS.append(url)
         CFG.append({
             k: gallery_dl.config.get(("extractor", "twitter"), k)
@@ -98,6 +99,7 @@ class _FakeDownloadJob:
     def run(self) -> None:
         if self.url.endswith("/with_replies") and RAISE_REPLIES:
             raise RuntimeError("boom")
+        self.pathfmt = object()
 
 
 def _run_tests() -> None:
