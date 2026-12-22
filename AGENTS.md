@@ -4,9 +4,8 @@ Single agent doc for this repo. Read first. Traps: `CLAUDE.md`. Architecture: `R
 
 ## Findings
 - F54 [medium · 1 · 2026-12-22→2026-12-22] Split recordings sent between 2026-12-21 10:02 and the 2026-12-22 09:00 splitter fix stutter: display times lost (verified on `_fakeoppa_1797950644`).
-  - Originals are gone; rebuilding display times from H.264 frame order is untested.
-- F58 [low · 1 · 2026-12-22→2026-12-22] `register_media`: parts get rows one by one (hash between), so the dispatcher can claim a partial split group (verified: `ptr.k04_1797966421`, 2 of 4).
-  - Effect: one live goes out as several albums; part numbers stay right. Fix idea: hash all parts first, insert them in one transaction; `reconcile` has the same loop.
+  - Damaged: 57 parts, msgs 42264-42322 (7 recordings); splits before and after are healthy.
+  - Repair, no re-encode: k-th displayed frame's time = decode time 2 packets later; frame order from H.264 picture order counts.
 - F39 [medium · 2 · 2026-12-04→2026-12-04] `recorder record` (bot `/record`): hung hours after `InstanceLock`, before `tiktok.lock`; cause unknown (verified). Next time: `kill -USR1 <pid>`, read `~/.local/log/record/<handle>.log`.
 
 ## Commands
@@ -122,6 +121,8 @@ Single agent doc for this repo. Read first. Traps: `CLAUDE.md`. Architecture: `R
 - Seam: if that rewrite fails on both splitter routes, the in-ceiling recording stays unsent on disk and retries with backoff.
 - A single-keyframe size run counts as a switch blip and merges into the group before; a genuine one-keyframe duet is indistinguishable.
 - Stored captions of recorder split parts end in ` · duet` / ` · solo` (`ingest.duet_captions`, shared by `register_media` and `reconcile_recordings`); only the drain turns them into visible text.
+- Every site registering split parts wraps the loop in `ingest.group_insert`: hash all parts first, then insert in one `store.batch()`, so no partial group is claimable.
+- Trap: `ItemStore.open` writes, so a second store opened while a batch is open blocks; tests peek with a read-only `sqlite3` connection.
 - Part numbers are positions in the whole `group_key` (`ItemStore.group_item_ids`), across albums and reconnect segments; an album lists only its own duet parts.
 - Trap: per-item captions make Telegram hide an album's caption; caption the first item only.
 - `register_media` demotes split parts only without an explicit `group_key`; inside a reconnect session it would reorder the album.
@@ -145,7 +146,7 @@ Single agent doc for this repo. Read first. Traps: `CLAUDE.md`. Architecture: `R
 - TikTok `longdesaint88890703` removed from the suite, files included (owner, 2026-12-22).
 - Remove X `Longdesaint` too, files included, exact name only; approved, not yet done (owner, 2026-12-22).
 - Albums get one caption, on the first item, listing duet parts, e.g. `@user · tiktok · live · duet: parts 5, 9` (owner, 2026-12-22).
-- Repair and resend the stuttering split recordings: one part as trial, the rest only if it works (owner, 2026-12-22).
+- Repair and resend all stuttering split recordings; the trial part (msg 42343) plays right on the owner's phone (owner, 2026-12-22).
 - F54 and the X removal are done one by one, each in its own session (owner, 2026-12-22).
 - Deploying a fix does not wait for a live to end; restart the recorder mid-recording (owner, 2026-12-22).
 - Idea: do not separate solo and duet; cut at 15 min, waiting for a running duet to end (owner, 2026-12-22).

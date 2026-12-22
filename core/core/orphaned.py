@@ -44,7 +44,7 @@ from . import media_prep, stability
 from .dedup import MEDIA_EXTENSIONS
 from .deletion import DeletionGuard
 from .files import cleanup_sidecars, ORPHANED_SOURCE_NAME
-from .ingest import register_file, IngestOutcome
+from .ingest import register_file, IngestOutcome, group_insert
 from .routing import parse_route
 from .sorter import DEFAULT_UNSORTED_DIRNAME
 from .grouping import split_group_key
@@ -497,26 +497,28 @@ def ingest_folder(
                     ORPHANED_PLATFORM, chat_id, f"{f.stem} [original]")
         doc_accounted = 0
         if keep_original_as_doc:
-            for doc in doc_targets:
-                try:
-                    res = register_file(
-                        store, doc,
-                        source    = ORPHANED_SOURCE,
-                        platform  = ORPHANED_PLATFORM,
-                        username  = chat_id,
-                        chat_id   = chat_id,
-                        topic_id  = topic_id,
-                        group_key = doc_gk,
-                        caption   = doc.name if doc_gk else f.name,
-                        priority  = priority,
-                    )
-                    doc_accounted += 1
-                    setattr(rep, _OUTCOME_TALLY[res.outcome],
-                            getattr(rep, _OUTCOME_TALLY[res.outcome]) + 1)
-                except Exception as e:       # pragma: no cover — defensive
-                    rep.errors.append(f"{doc.name}: keep-original {e}")
-                    log.exception(
-                        "orphaned: register_file (keep-original) on %s", doc)
+            with group_insert(store, doc_targets) as digests:
+                for doc in doc_targets:
+                    try:
+                        res = register_file(
+                            store, doc,
+                            source    = ORPHANED_SOURCE,
+                            platform  = ORPHANED_PLATFORM,
+                            username  = chat_id,
+                            chat_id   = chat_id,
+                            topic_id  = topic_id,
+                            group_key = doc_gk,
+                            caption   = doc.name if doc_gk else f.name,
+                            priority  = priority,
+                            digest    = digests.get(doc),
+                        )
+                        doc_accounted += 1
+                        setattr(rep, _OUTCOME_TALLY[res.outcome],
+                                getattr(rep, _OUTCOME_TALLY[res.outcome]) + 1)
+                    except Exception as e:       # pragma: no cover — defensive
+                        rep.errors.append(f"{doc.name}: keep-original {e}")
+                        log.exception(
+                            "orphaned: register_file (keep-original) on %s", doc)
 
         # Register every output. Split parts of one original share a synthetic
         # group_key so the dispatcher albums them (ordered) as a single batch;
@@ -526,39 +528,41 @@ def ingest_folder(
         split_gk = (split_group_key(ORPHANED_PLATFORM, chat_id, f.stem)
                     if prep.individual else None)
         outcomes: list[IngestOutcome] = []
-        for out in prep.outputs:
-            if split_gk is not None:
-                group_key, caption = split_gk, out.name
-            else:
-                group_key, caption = _route_for(folder, chat_id, out)
-                # A loose file that _route_for would send alone (group_key=None)
-                # but which the name-similarity pass grouped with siblings: swap
-                # in the shared cluster key so the dispatcher albums them. Keep
-                # the per-file caption (its own name) so every filename shows in
-                # the album header (drain.orphaned_caption lists them).
-                if group_key is None:
-                    ck = cluster_keys.get(str(f))
-                    if ck is not None:
-                        group_key, caption = ck, out.name
-            try:
-                res = register_file(
-                    store, out,
-                    source    = ORPHANED_SOURCE,
-                    platform  = ORPHANED_PLATFORM,
-                    username  = chat_id,
-                    chat_id   = chat_id,
-                    topic_id  = topic_id,
-                    group_key = group_key,
-                    caption   = caption,
-                    priority  = priority,
-                )
-            except Exception as e:           # pragma: no cover — defensive
-                rep.errors.append(f"{out.name}: {e}")
-                log.exception("orphaned: register_file raised on %s", out)
-                continue
-            outcomes.append(res.outcome)
-            setattr(rep, _OUTCOME_TALLY[res.outcome],
-                    getattr(rep, _OUTCOME_TALLY[res.outcome]) + 1)
+        with group_insert(store, prep.outputs) as digests:
+            for out in prep.outputs:
+                if split_gk is not None:
+                    group_key, caption = split_gk, out.name
+                else:
+                    group_key, caption = _route_for(folder, chat_id, out)
+                    # A loose file that _route_for would send alone (group_key=None)
+                    # but which the name-similarity pass grouped with siblings: swap
+                    # in the shared cluster key so the dispatcher albums them. Keep
+                    # the per-file caption (its own name) so every filename shows in
+                    # the album header (drain.orphaned_caption lists them).
+                    if group_key is None:
+                        ck = cluster_keys.get(str(f))
+                        if ck is not None:
+                            group_key, caption = ck, out.name
+                try:
+                    res = register_file(
+                        store, out,
+                        source    = ORPHANED_SOURCE,
+                        platform  = ORPHANED_PLATFORM,
+                        username  = chat_id,
+                        chat_id   = chat_id,
+                        topic_id  = topic_id,
+                        group_key = group_key,
+                        caption   = caption,
+                        priority  = priority,
+                        digest    = digests.get(out),
+                    )
+                except Exception as e:           # pragma: no cover — defensive
+                    rep.errors.append(f"{out.name}: {e}")
+                    log.exception("orphaned: register_file raised on %s", out)
+                    continue
+                outcomes.append(res.outcome)
+                setattr(rep, _OUTCOME_TALLY[res.outcome],
+                        getattr(rep, _OUTCOME_TALLY[res.outcome]) + 1)
 
         # Passthrough (untouched original): keep the legacy hash-failure
         # quarantine so a corrupt loose file isn't re-hashed every sweep.

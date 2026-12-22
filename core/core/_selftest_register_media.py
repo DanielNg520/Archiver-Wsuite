@@ -312,6 +312,108 @@ def _run(tmp: Path) -> None:
     )
     store5.close()
 
+    # 9. Split group becomes visible atomically to another connection
+    def _peer_row_count(db_path: str) -> int:
+        import sqlite3
+
+        conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
+        try:
+            return conn.execute("SELECT COUNT(*) FROM items").fetchone()[0]
+        finally:
+            conn.close()
+
+    parts_atomic = [_make_stable_file(tmp / f"atomic_part{i:03d}.mp4") for i in range(4)]
+    ingest.media_prep.prepare = (                             # type: ignore
+        lambda p, split_seconds=None: PrepResult(
+            outputs=parts_atomic, transformed=True, individual=True
+        )
+    )
+    db6_path = str(tmp / "atomic_split.db")
+    store6 = ItemStore.open(db6_path)
+    live6 = _make_stable_file(tmp / "live6.mp4")
+
+    orig_full_hash = ingest.full_hash
+    orig_add_item = store6.add_item
+    counts_during_hash: list[int] = []
+    counts_after_insert: list[int] = []
+
+    def _spy_full_hash(*args, **kwargs):
+        counts_during_hash.append(_peer_row_count(db6_path))
+        return orig_full_hash(*args, **kwargs)
+
+    def _spy_add_item(*args, **kwargs):
+        result = orig_add_item(*args, **kwargs)
+        counts_after_insert.append(_peer_row_count(db6_path))
+        return result
+
+    ingest.full_hash = _spy_full_hash                         # type: ignore
+    store6.add_item = _spy_add_item                           # type: ignore
+    try:
+        register_media(
+            store6, live6, source="recorder", platform="tiktok", username="g",
+            caption_for=lambda o: f"@g · {o.stem}",
+            identifier_for=lambda o: f"recorder_{o.stem}",
+        )
+    finally:
+        ingest.full_hash = orig_full_hash
+        store6.add_item = orig_add_item                       # type: ignore
+
+    check(
+        bool(counts_during_hash) and all(c == 0 for c in counts_during_hash),
+        "atomic split: peer connection sees 0 rows during every hash call",
+    )
+    check(
+        bool(counts_after_insert) and all(c == 0 for c in counts_after_insert),
+        "atomic split: peer connection sees 0 rows after every insert",
+    )
+    check(
+        _peer_row_count(db6_path) == 4,
+        "atomic split: peer connection sees all 4 rows after register_media returns",
+    )
+    check(
+        len(counts_during_hash) == 4,
+        "atomic split: ingest.full_hash called exactly 4 times",
+    )
+    if not live6.exists():
+        live6 = _make_stable_file(tmp / "live6.mp4")
+    repeat_outcomes = register_media(
+        store6, live6, source="recorder", platform="tiktok", username="g",
+        caption_for=lambda o: f"@g · {o.stem}",
+        identifier_for=lambda o: f"recorder_{o.stem}",
+    ).outcomes
+    check(
+        len(repeat_outcomes) == 4
+        and all(o == IngestOutcome.ALREADY_KNOWN for o in repeat_outcomes),
+        "atomic split repeat: all outcomes are ALREADY_KNOWN",
+    )
+    check(
+        all(p.exists() for p in parts_atomic),
+        "atomic split repeat: all 4 part files still exist on disk",
+    )
+    check(
+        len(_rows(store6)) == 4,
+        "atomic split repeat: store still has 4 rows",
+    )
+    store6.close()
+
+    single_atomic = _make_stable_file(tmp / "atomic_single.mp4")
+    ingest.media_prep.prepare = (                             # type: ignore
+        lambda p, split_seconds=None: PrepResult(
+            outputs=[p], transformed=False, individual=False
+        )
+    )
+    store7 = ItemStore.open(str(tmp / "atomic_single.db"))
+    register_media(
+        store7, single_atomic, source="recorder", platform="tiktok", username="h",
+        caption_for=lambda o: f"@h · {o.stem}",
+        identifier_for=lambda o: f"recorder_{o.stem}",
+    )
+    check(
+        len(_rows(store7)) == 1,
+        "atomic split: single-file passthrough still inserts 1 row",
+    )
+    store7.close()
+
 
 def main() -> int:
     _orig = ingest.media_prep.prepare

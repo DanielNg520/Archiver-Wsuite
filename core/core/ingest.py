@@ -39,10 +39,11 @@ double row.
 from __future__ import annotations
 
 import logging
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from enum import Enum
 from pathlib import Path
-from typing import Callable
+from typing import Callable, Iterator
 
 from . import identity, media_prep, stability
 from .dedup import _pick_winner
@@ -90,6 +91,26 @@ class IngestResult:
         return self.outcome in (IngestOutcome.INSERTED, IngestOutcome.REARMED)
 
 
+@contextmanager
+def group_insert(store: ProducerStore, paths: list[Path]) -> Iterator[dict[Path, str]]:
+    """Register the outputs of one split file. Yields path -> hash for the
+    stable paths, precomputed before any transaction opens; two or more paths
+    insert inside store.batch() so all rows commit together. Fewer than two
+    paths yield an empty dict and open no transaction."""
+    if len(paths) < 2:
+        yield {}
+        return
+    digests: dict[Path, str] = {}
+    for p in paths:
+        if not stability.is_stable(p):
+            continue
+        d = full_hash(p)
+        if d is not None:
+            digests[p] = d
+    with store.batch():
+        yield digests
+
+
 def register_file(
     store:    ProducerStore,
     path:     Path,
@@ -103,6 +124,7 @@ def register_file(
     priority:   int = 100,
     identifier: str | None = None,
     topic_id:   int | None = None,
+    digest:     str | None = None,
 ) -> IngestResult:
     """Register one finished media file as a pending upload. Never raises for
     an expected condition (unstable / unreadable / duplicate) — it reports the
@@ -112,21 +134,27 @@ def register_file(
     from the resolver chain). Producers with their own stable identity scheme
     — the recorder's `recorder_<stem>` — pass it so a file registered live and
     the same file re-registered by a sweep collide on UNIQUE(platform,
-    identifier) instead of duplicating."""
+    identifier) instead of duplicating.
+
+    When `digest` is given the caller has already checked stability and
+    hashed the file, so both of those steps are skipped; the already-tracked
+    check still runs."""
     path = Path(path)
 
-    # 1. stabilize — refuse to register a file that's still being written.
-    if not stability.is_stable(path):
-        return IngestResult(IngestOutcome.UNSTABLE)
+    if digest is None:
+        # 1. stabilize — refuse to register a file that's still being written.
+        if not stability.is_stable(path):
+            return IngestResult(IngestOutcome.UNSTABLE)
 
     # Cheap short-circuit: this exact path is already tracked.
     if store.has_file_path(str(path)):
         return IngestResult(IngestOutcome.ALREADY_KNOWN)
 
-    # 2. hash — the global-dedup key, stamped on every row.
-    digest = full_hash(path)
     if digest is None:
-        return IngestResult(IngestOutcome.HASH_FAILED)
+        # 2. hash — the global-dedup key, stamped on every row.
+        digest = full_hash(path)
+        if digest is None:
+            return IngestResult(IngestOutcome.HASH_FAILED)
 
     # 3. dedup-collapse — if these exact bytes already have a row, keep one copy.
     #    SKIPPED for orphaned (chat_id-folder) drops: a chat_id folder is a pure
@@ -351,21 +379,23 @@ def register_media(
     if mark_duets:
         part_captions = duet_captions(prep, part_captions)
     outcomes: list[IngestOutcome] = []
-    for out, part_caption in zip(prep.outputs, part_captions):
-        ident = identifier_for(out) if identifier_for else None
-        res = register_file(
-            store, out,
-            source     = source,
-            platform   = platform,
-            username   = username,
-            chat_id    = chat_id,
-            group_key  = album_gk,
-            caption    = part_caption,
-            priority   = part_priority,
-            identifier = ident,
-            topic_id   = topic_id,
-        )
-        outcomes.append(res.outcome)
+    with group_insert(store, list(prep.outputs)) as digests:
+        for out, part_caption in zip(prep.outputs, part_captions):
+            ident = identifier_for(out) if identifier_for else None
+            res = register_file(
+                store, out,
+                source     = source,
+                platform   = platform,
+                username   = username,
+                chat_id    = chat_id,
+                group_key  = album_gk,
+                caption    = part_caption,
+                priority   = part_priority,
+                identifier = ident,
+                topic_id   = topic_id,
+                digest     = digests.get(out),
+            )
+            outcomes.append(res.outcome)
 
     result = PreparedResult(outcomes=outcomes, prep_ok=True,
                             transformed=prep.transformed)
@@ -443,25 +473,27 @@ def recover_oversize_failed(store, *, max_splits: int = 1) -> int:
         gk = split_group_key(row.platform, row.username,
                              f"{path.stem} [original]")
         accounted = 0
-        for part in parts:
-            try:
-                res = register_file(
-                    store, part,
-                    source    = row.source,
-                    platform  = row.platform,
-                    username  = row.username,
-                    chat_id   = row.chat_id,
-                    topic_id  = row.topic_id,
-                    group_key = gk,
-                    caption   = part.name,
-                    priority  = row.priority,
-                )
-            except Exception:                    # pragma: no cover — defensive
-                log.exception("recover_oversize: register_file on %s", part)
-                continue
-            if res.outcome not in (IngestOutcome.HASH_FAILED,
-                                   IngestOutcome.UNSTABLE):
-                accounted += 1
+        with group_insert(store, parts) as digests:
+            for part in parts:
+                try:
+                    res = register_file(
+                        store, part,
+                        source    = row.source,
+                        platform  = row.platform,
+                        username  = row.username,
+                        chat_id   = row.chat_id,
+                        topic_id  = row.topic_id,
+                        group_key = gk,
+                        caption   = part.name,
+                        priority  = row.priority,
+                        digest    = digests.get(part),
+                    )
+                except Exception:                # pragma: no cover — defensive
+                    log.exception("recover_oversize: register_file on %s", part)
+                    continue
+                if res.outcome not in (IngestOutcome.HASH_FAILED,
+                                       IngestOutcome.UNSTABLE):
+                    accounted += 1
         if accounted != len(parts):
             log.warning("recover_oversize: %s — only %d/%d parts registered; "
                         "original + row kept, retrying next sweep",

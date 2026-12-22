@@ -49,7 +49,7 @@ from core import (
 )
 from dotenv import dotenv_values
 from core.hashing import full_hash
-from core.ingest import duet_captions
+from core.ingest import duet_captions, group_insert
 from core.paths import recorder_state_dir, recording_roots
 from core.platform import paths as _osp
 from core.recorder_lock import live_recording_user as _live_recording_user
@@ -323,7 +323,8 @@ def _reconcile_dir(
     new_archive_entries: list[str] = []
 
     def _register(out: Path, *, group_key: str | None = None,
-                  caption: str | None = None) -> bool:
+                  caption: str | None = None,
+                  digest: str | None = None) -> bool:
         """Register one ready-to-send file — a canonical original, or a
         media_prep output for a converted container. Returns True once the file
         is accounted for (a row was inserted, an existing row already covers it,
@@ -347,7 +348,8 @@ def _reconcile_dir(
             return False
 
         # Content-hash the new file — the move/rename-proof identity.
-        digest = full_hash(out)
+        if digest is None:
+            digest = full_hash(out)
 
         # Re-introduction guard: if these exact bytes already belong to an
         # ALREADY-UPLOADED row (under a different path), this is a copy the user
@@ -421,6 +423,8 @@ def _reconcile_dir(
     # 'database is locked'. Per-file autocommit releases the lock before the next
     # hash. It's cheap here: under synchronous=NORMAL a WAL commit doesn't fsync
     # (fsync only at checkpoint), so we are NOT paying a sync per file.
+    # Split parts are the exception: all parts of one file are registered inside
+    # group_insert's single batch so the dispatcher cannot claim a partial album.
     for f in sorted(files):
         if not f.is_file():
             continue
@@ -494,10 +498,12 @@ def _reconcile_dir(
                     for out in targets]
         if mark_duets:
             captions = duet_captions(prep, captions)
-        accounted = sum(
-            1 for out, cap in zip(targets, captions)
-            if _register(out, group_key=split_gk, caption=cap)
-        )
+        with group_insert(db, targets) as digests:
+            accounted = sum(
+                1 for out, cap in zip(targets, captions)
+                if _register(out, group_key=split_gk, caption=cap,
+                             digest=digests.get(out))
+            )
 
         # Retire the replaced original only once every output is accounted for,
         # so a partial-registration failure keeps the source bytes on disk.

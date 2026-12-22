@@ -220,6 +220,84 @@ def test_reconcile_converts_ts(tmp: Path) -> None:
     store.close()
 
 
+def test_reconcile_split_group_atomic(tmp: Path) -> None:
+    print("\n── reconcile commits split group atomically ──")
+    import sqlite3
+    import time
+    import archiver.reconcile as reconcile_mod
+    from archiver.reconcile import _reconcile_dir, ReconcileReport, _recorder_identifier
+    from core.media_prep import PrepResult
+
+    user_dir = tmp / "split-out" / "someuser"
+    user_dir.mkdir(parents=True)
+    old_mtime = time.time() - 3600
+    raw = user_dir / "live_long.mp4"
+    raw.write_bytes(os.urandom(1024))
+    os.utime(raw, (old_mtime, old_mtime))
+
+    parts_dir = tmp / "split-parts"
+    parts_dir.mkdir(parents=True)
+    parts = []
+    for i in range(4):
+        part = parts_dir / f"live_long_part{i}.mp4"
+        part.write_bytes(os.urandom(1024))
+        os.utime(part, (old_mtime, old_mtime))
+        parts.append(part)
+
+    db_path = str(tmp / "split.db")
+    store = ItemStore.open(db_path)
+    real_add_item = store.add_item
+    recorded_counts: list[int] = []
+
+    def spy_add_item(*args, **kwargs):
+        result = real_add_item(*args, **kwargs)
+        conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
+        try:
+            recorded_counts.append(
+                conn.execute("SELECT COUNT(*) FROM items").fetchone()[0]
+            )
+        finally:
+            conn.close()
+        return result
+
+    store.add_item = spy_add_item
+    report = ReconcileReport(platform="tiktok", username="someuser")
+    orig_prepare = reconcile_mod.media_prep.prepare
+    reconcile_mod.media_prep.prepare = (
+        lambda p, split_seconds=None: PrepResult(
+            outputs=parts, transformed=True, individual=True
+        )
+    )
+    try:
+        _reconcile_dir(
+            platform=None, username="someuser", db=store, scan_dir=user_dir,
+            recursive=True, seed_extractor_archive=False, report=report,
+            source="recorder", identifier_for_path=_recorder_identifier,
+            priority=5, guard=None,
+        )
+    finally:
+        reconcile_mod.media_prep.prepare = orig_prepare
+
+    check(
+        len(recorded_counts) == 4 and all(c == 0 for c in recorded_counts),
+        f"4 add_item calls saw 0 rows on another connection (got {recorded_counts})",
+    )
+
+    other = ItemStore.open(db_path)
+    try:
+        rows = other.list_items(limit=100)
+    finally:
+        other.close()
+
+    check(len(rows) == 4, f"second connection sees 4 rows (got {len(rows)})")
+    group_keys = {row.group_key for row in rows}
+    check(
+        len(group_keys) == 1 and next(iter(group_keys)) is not None,
+        f"all 4 rows share one non-None group_key (got {group_keys})",
+    )
+    store.close()
+
+
 def test_instance_lock(tmp: Path) -> None:
     print("\n── single-instance lock refuses a second holder ──")
     from core import InstanceLock, InstanceAlreadyRunning
@@ -247,6 +325,7 @@ def main() -> None:
         test_pending_twin_still_dedups(tmp)
         test_orphaned_skips_dedup(tmp)
         test_reconcile_converts_ts(tmp)
+        test_reconcile_split_group_atomic(tmp)
         test_instance_lock(tmp)
     print(f"\nALL PASS ({_checks} checks)")
 
