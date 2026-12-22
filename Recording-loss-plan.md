@@ -9,8 +9,8 @@ Code is written through TriAPI; Claude plans, checks and applies. TriAPI cost pe
 - [x] Session 3: `/record` leaves recorder off (F46)
 - [x] Session 4: failed TikTok scans count as complete (F47)
 - [ ] Session 5: TikTok photo pass times out (F48)
-- [ ] Owner: Wi-Fi
-- [ ] After Wi-Fi: re-run full history for 43 users
+- [ ] Owner: Wi-Fi (waits until the owner is home; does not block Session 5)
+- [ ] Last, before Cleanup: re-run full history for 43 users
 - [ ] Cleanup
 
 ## Session 1: archiver deletes the recorder's finished parts
@@ -45,14 +45,15 @@ Code is written through TriAPI; Claude plans, checks and applies. TriAPI cost pe
 - First confirm the cause: do photo posts older than the first 10 minutes ever arrive? Then design the fix.
 - Reuse to consider: the yt-dlp pass already lists every post, photo posts included.
 
-## After Wi-Fi: re-run full history (owner approved, 2026-12-21)
+## Re-run full history (owner approved, 2026-12-21)
 - Users: `$CONFIG/archiver-suite/f47-rearm-users.txt` (43 TikTok users with a failed walk, 2026-12-14 to 2026-12-21).
-- Only once the Wi-Fi check below passes. Skip names no longer on the roster.
+- Only when all fixes are done and the dispatcher queue is drained (owner, 2026-12-21), and the Wi-Fi check below passes.
+- Skip names no longer on the roster.
 - For each: `ItemStore.rearm_full_history("tiktok", user)` and `platforms.close_walk`; the loop then walks them. Delete the list afterwards.
 - Expect a batch of old posts to be sent.
 
 ## Owner: Wi-Fi
-- Reboot the AT&T gateway. If drops return, turn off band steering or use Ethernet.
+- Owner is away from home (2026-12-21); reboot the AT&T gateway on return. If drops return, turn off band steering or use Ethernet.
 - The gateway steers this machine to 5 GHz, where authentication times out; about 1,500 drops a day since 2026-12-20.
 - Check: `no lease` events in the NetworkManager log return to under 20 a day.
 
