@@ -787,9 +787,10 @@ _SAMPLE_POSITIONS = (0.25, 0.5, 0.75)  # fractions of duration
 _SAMPLE_FRAMES    = 20                 # frames decoded per sample
 _BAR_HEIGHT_FRAC  = 0.9                # content height <= this * frame height → barred
 _SAMPLE_TIMEOUT_S = 60.0
+_LABEL_BUDGET_S   = 300.0              # caps total cropdetect time across all parts
 
 
-def _has_bars(path: Path) -> bool | None:
+def _has_bars(path: Path, deadline: float | None = None) -> bool | None:
     """True/False for dark letterbox bars, or None when undeterminable."""
     info = ffprobe.probe_json(
         path, show_entries="stream=height", select_streams="v:0",
@@ -804,6 +805,12 @@ def _has_bars(path: Path) -> bool | None:
         return None
     parsed: list[int] = []
     for pos in _SAMPLE_POSITIONS:
+        timeout = _SAMPLE_TIMEOUT_S
+        if deadline is not None:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            timeout = min(_SAMPLE_TIMEOUT_S, remaining)
         cmd = [
             "ffmpeg", "-v", "info", "-nostdin",
             "-ss", f"{duration * pos:.3f}", "-i", str(path),
@@ -812,7 +819,7 @@ def _has_bars(path: Path) -> bool | None:
             "-f", "null", "-",
         ]
         ok, stderr = ffmpeg.run_ffmpeg_with_stderr(
-            cmd, what="cropdetect", timeout=_SAMPLE_TIMEOUT_S)
+            cmd, what="cropdetect", timeout=timeout)
         if not ok:
             continue
         last_h: int | None = None
@@ -827,7 +834,7 @@ def _has_bars(path: Path) -> bool | None:
                 last_h = int(parts[1])
             except ValueError:
                 continue
-        if last_h is not None:
+        if last_h is not None and last_h > 0:
             parsed.append(last_h)
     if not parsed:
         return None
@@ -836,16 +843,24 @@ def _has_bars(path: Path) -> bool | None:
     return barred * 2 > len(parsed)
 
 
+DUET_LABELS = ("duet", "solo")  # labels duet_labels emits, parsed back from captions by dispatcher
+
+
 def duet_labels(parts: list[Path]) -> list[str]:
-    """Label each part "duet" (dark bars) or "solo"; [] if none barred/unknown."""
+    """Label each part "duet" (dark bars), "solo", or "" (unknown); [] if none barred."""
+    deadline = time.monotonic() + _LABEL_BUDGET_S
     labels: list[str] = []
     for part in parts:
-        verdict = _has_bars(part)
+        if time.monotonic() >= deadline:
+            labels.append("")
+            continue
+        verdict = _has_bars(part, deadline)
         if verdict is None:
             log.warning("media_prep: could not determine bar state for %s",
                         part.name)
-            return []
-        labels.append("duet" if verdict else "solo")
+            labels.append("")
+        else:
+            labels.append("duet" if verdict else "solo")
     if "duet" not in labels:
         return []
     return labels

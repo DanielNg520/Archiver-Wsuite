@@ -237,6 +237,7 @@ def register_media(
     identifier_for: Callable[[Path], str] | None = None,
     caption_for:    Callable[[Path], str | None] | None = None,
     album_split_parts: bool = True,
+    mark_duets:        bool = False,
     retire_original:   Callable[[Path], None] | None = None,
 ) -> PreparedResult:
     """Telegram-prep a file, then register every output as a pending upload.
@@ -265,6 +266,9 @@ def register_media(
     `retire_original(path)` is invoked once prep replaced the original AND every
     output is accounted for — the caller owns the delete policy / safebrake; it
     is skipped if any output failed to register, so source bytes are never lost.
+    When `mark_duets` is True and prep split the file, each part's caption
+    gets ` · duet` or ` · solo` appended (via `media_prep.duet_labels`); an
+    unknown part keeps its caption.
 
     Never raises for an expected condition — a prep or register failure is
     reported, the original is left on disk, and the caller keeps going."""
@@ -314,10 +318,14 @@ def register_media(
     part_priority = (priority + SPLIT_PART_PRIORITY_DEMOTE
                      if prep.individual else priority)
 
+    labels = media_prep.duet_labels(prep.outputs) if mark_duets and prep.individual else []
     outcomes: list[IngestOutcome] = []
-    for out in prep.outputs:
+    for i, out in enumerate(prep.outputs):
         ident = identifier_for(out) if identifier_for else None
         cap = caption_for(out) if caption_for else None
+        part_caption = cap if cap is not None else caption
+        if labels and labels[i]:
+            part_caption = f"{part_caption} · {labels[i]}" if part_caption else labels[i]
         res = register_file(
             store, out,
             source     = source,
@@ -325,7 +333,7 @@ def register_media(
             username   = username,
             chat_id    = chat_id,
             group_key  = album_gk,
-            caption    = cap if cap is not None else caption,
+            caption    = part_caption,
             priority   = part_priority,
             identifier = ident,
             topic_id   = topic_id,

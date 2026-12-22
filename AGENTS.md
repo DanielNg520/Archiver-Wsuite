@@ -3,12 +3,11 @@
 Single agent doc for this repo. Read first. Traps: `CLAUDE.md`. Architecture: `README.md`. Code map: `DESIGN.md`.
 
 ## Findings
-- F43 [medium · 1 · 2026-12-21→2026-12-21] `core/media_prep.py` `_has_bars`: all-black frames give negative cropdetect h, counted barred, so dark solo labels duet (verified). Fix: skip h<=0.
 - F39 [medium · 2 · 2026-12-04→2026-12-04] `recorder record` (bot `/record`): hung hours after `InstanceLock`, before `tiktok.lock`; cause unknown (verified). Next time: `kill -USR1 <pid>`, read `~/.local/log/record/<handle>.log`.
 
 ## Commands
 
-- Tests: `python tools/setup_test_venv.py` once, then `PYTHONPATH="core:archiver:recorder:dispatcher:ops" PYTHONUTF8=1 .venv-test/bin/python3 tests/test_seams.py` (306 checks).
+- Tests: `python tools/setup_test_venv.py` once, then `PYTHONPATH="core:archiver:recorder:dispatcher:ops" PYTHONUTF8=1 .venv-test/bin/python3 tests/test_seams.py` (318 checks).
 - Trap: selftests without their own isolation (e.g. `core._selftest_media_prep`) write the live `locks_dir`; run them with `ARCHIVER_CONFIG_HOME=<tmp>`.
 - Ops selftests: `PYTHONPATH=core:ops PYTHONUTF8=1 .venv-test/bin/python3 -m ops._selftest_bot` (also `_selftest_bot_p2`, `_selftest_health`); not in `test_seams.py`.
 - Selftests: `PYTHONPATH=core:recorder PYTHONUTF8=1 .venv-test/bin/python3 -m recorder._selftest_<name>`; same pattern per package.
@@ -89,6 +88,7 @@ Single agent doc for this repo. Read first. Traps: `CLAUDE.md`. Architecture: `R
 - Groups under `_MIN_GROUP_S` (30s) merge into a neighbour, never across a jump; a lone keyframe after a jump at file end stays its own part.
 - CLI splitter fallback ignores the cut plan and logs a warning; live splits import AutoSplitter in-process.
 - A single-keyframe size run counts as a switch blip and merges; a genuine one-keyframe duet is indistinguishable.
+- Recorder splits: `register_media(mark_duets=True)` appends `media_prep.duet_labels` to part captions; drain `album_item_captions` sends them per album item.
 - Trap: the segment muxer measures cut times from the file's first timestamp, not raw pts, hence midpoint cuts; gaps under two keyframe intervals tolerate little offset (unverified).
 - Trap: a plan of `[]` clears `duration_split`, so a file barely over `split_seconds` with one size group passes whole.
 - Seam: an old splitter without `cut_times` raises TypeError; `_split_in_process` treats it as a split failure and records backoff.
@@ -106,6 +106,7 @@ Single agent doc for this repo. Read first. Traps: `CLAUDE.md`. Architecture: `R
 - Markers go on every part of a live containing a duet part; all-solo lives stay unmarked (owner, 2026-12-21).
 - Measured: ptr.k04 duet parts are 720x1280 with picture 720x652 at y=314; solo 640x1280 has no bars.
 - Duet/solo marker is plain caption text ` · duet` / ` · solo`, no hashtag (owner, 2026-12-21).
+- A part with no verdict (all-black samples, probe failure, 300s `_LABEL_BUDGET_S` spent) gets no label; other parts keep theirs (owner, 2026-12-21).
 - No `fast_upload` sender pool: setup is about 1.4s per file over 10 MiB, about 29 min/month, not worth it (owner, 2026-12-11).
 
 - Recorder falls back to `~/.recorder/<user>/` when StoragEDGE is absent (owner, 2026-10-09).
@@ -160,14 +161,10 @@ Single agent doc for this repo. Read first. Traps: `CLAUDE.md`. Architecture: `R
 
 ## Carryover
 
-### Duet/solo cut plan
-- Step 2 in progress; prompts in TriAPI `rebuild/tasks/archiver_duet_marker/`. `media_prep.duet_labels(parts)` exists (cropdetect bars), verified on real parts.
-- Next: `_selftest_media_prep` case for `duet_labels` (ffmpeg `pad` makes barred fixture).
-- Next: `register_media(..., mark_duets=False)`; split output with flag appends ` · <label>` per part; recorder `enqueue.py` (tiktok) and `startup_sweep.py` pass it.
-- Next: per-item album captions: `send_album` gains `item_captions`; `drain.album_caption_for` path fills them when split items carry markers; update ABC, 4 seam fakes, seam 33.
-- Before wiring `duet_labels`: one `None` part drops all labels, and worst case is 3x60s per part with no total budget (suspected).
+### Duet/solo markers
+- Watch: first labelled split album; unverified how Telegram clients show per-item captions inside a grouped album.
 - Seam: Telegram reports 640x1280 for 720x1280 duet parts (server attribute); unverified whether playback is affected.
-- Real sample parts: `/tmp/claude-1000/s/935031965730/scratchpad/dl/` (002 solo, 003/007 duet); re-download msg 42266/42267/42271 if cleared.
+- Real sample parts: msgs 42266 (solo), 42267/42271 (duet) of ptr.k04; re-download to re-test `duet_labels`.
 
 - **Watch:** fast-album `media rejected by destination (album` should drop near zero (was 19/21 for albums with silent videos); residual rejections still retry natively.
 

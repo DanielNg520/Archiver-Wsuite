@@ -451,10 +451,43 @@ def test_split_album_seam(tmp: Path) -> None:
     ok(cap == "@alice · tiktok · live · bigvideo #live",
        "split album caption is the recorder format with the _partNNN token stripped, "
        "named once — not a list of raw part filenames")
+    ok(fake.album_item_captions[0] is None,
+       "unlabelled split parts keep caption-on-first-item only")
     store = ItemStore.open(db_file)
     ok(store.counts_by_status().get("sent", 0) == 3,
        "all three part rows are terminal 'sent'")
     store.close()
+
+    gk2 = split_group_key("tiktok", "alice", "dvid")
+    db_file2 = str(tmp / "seam23b.db")
+    store2 = ItemStore.open(db_file2)
+    duet_captions = [
+        "@alice · tiktok · live · dvid_part000 · solo",
+        "@alice · tiktok · live · dvid_part001 · duet",
+        "@alice · tiktok · live · dvid_part002",
+    ]
+    for n, part_cap in enumerate(duet_captions):
+        f = _write_media(tmp / "tiktok" / "alice" / f"dvid_part{n:03d}.mp4",
+                         bytes([10 + n]) * 300)
+        store2.add_item(source="recorder", platform="tiktok", username="alice",
+                        identifier=f"dvid_p{n}", file_path=str(f),
+                        priority=10, group_key=gk2,
+                        caption=part_cap,
+                        content_hash=full_hash(f))
+    store2.close()
+
+    ps2 = PolicyStore()
+    ps2.set(BatchPolicy.SIZE_KEY, 10)
+    fake2 = _FakeSend()
+    _drain_once(db_file2, ps2, fake2, default_chat_id="-100123")
+
+    ok(len(fake2.sent_albums) == 1 and len(fake2.sent_albums[0]) == 3,
+       "all 3 labelled split parts shipped as ONE album")
+    header2 = "@alice · tiktok · live · dvid · solo #live"
+    ok(fake2.album_captions[0] == header2,
+       "labelled split album header preserves first-part solo marker with _partNNN stripped")
+    ok(fake2.album_item_captions[0] == [header2, "duet", None],
+       "split album item_captions carries header on item 0 and per-part duet/None labels")
 
 def test_video_metadata_backend_seam(tmp: Path) -> None:
     section("Seam 27: video-metadata backend (album videos must NOT ship as 1x1 images)")

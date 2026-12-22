@@ -163,14 +163,90 @@ def _run(tmp: Path) -> None:
           "split mode: split_seconds forwarded to media_prep.prepare")
     store.close()
 
+    # ── 6. mark_duets labels split part captions ──
+    duet_calls: list = []
+
+    def _duet_spy(p):
+        duet_calls.append(p)
+        return ["solo", "", "duet"]
+
+    ingest.media_prep.duet_labels = _duet_spy                 # type: ignore
+    parts = [_make_stable_file(tmp / f"live_part{i:03d}.mp4") for i in range(3)]
+    ingest.media_prep.prepare = (                             # type: ignore
+        lambda p, split_seconds=None: PrepResult(
+            outputs=parts, transformed=True, individual=True
+        )
+    )
+    store = ItemStore.open(str(tmp / "duet.db"))
+    live = _make_stable_file(tmp / "live.mp4")
+    register_media(
+        store, live, source="recorder", platform="tiktok", username="f",
+        caption_for=lambda o: f"@f · {o.stem}",
+        identifier_for=lambda o: f"recorder_{o.stem}",
+        mark_duets=True,
+    )
+    check(
+        [r["caption"] for r in _rows(store)] == [
+            "@f · live_part000 · solo",
+            "@f · live_part001",
+            "@f · live_part002 · duet",
+        ],
+        "mark_duets=True: appends non-empty duet labels to split captions",
+    )
+    check(duet_calls == [parts],
+          "mark_duets=True: duet_labels called once with split parts")
+    store.close()
+
+    parts2 = [_make_stable_file(tmp / f"live2_part{i:03d}.mp4") for i in range(3)]
+    ingest.media_prep.prepare = (                             # type: ignore
+        lambda p, split_seconds=None: PrepResult(
+            outputs=parts2, transformed=True, individual=True
+        )
+    )
+    store2 = ItemStore.open(str(tmp / "duet_off.db"))
+    live2 = _make_stable_file(tmp / "live2.mp4")
+    register_media(
+        store2, live2, source="recorder", platform="tiktok", username="f",
+        caption_for=lambda o: f"@f · {o.stem}",
+        identifier_for=lambda o: f"recorder_{o.stem}",
+    )
+    check(
+        [r["caption"] for r in _rows(store2)] == [
+            "@f · live2_part000",
+            "@f · live2_part001",
+            "@f · live2_part002",
+        ],
+        "mark_duets=False: split captions carry no duet label",
+    )
+    check(len(duet_calls) == 1,
+          "mark_duets=False: duet_labels not called")
+    store2.close()
+
+    ingest.media_prep.prepare = (                             # type: ignore
+        lambda p, split_seconds=None: PrepResult.passthrough(p)
+    )
+    store3 = ItemStore.open(str(tmp / "duet_pass.db"))
+    live3 = _make_stable_file(tmp / "live3.mp4")
+    register_media(
+        store3, live3, source="recorder", platform="tiktok", username="f",
+        caption_for=lambda o: f"@f · {o.stem}",
+        identifier_for=lambda o: f"recorder_{o.stem}",
+        mark_duets=True,
+    )
+    check(len(duet_calls) == 1,
+          "mark_duets=True passthrough: duet_labels not called")
+    store3.close()
+
 
 def main() -> int:
     _orig = ingest.media_prep.prepare
+    _orig_duet = ingest.media_prep.duet_labels
     try:
         with tempfile.TemporaryDirectory() as d:
             _run(Path(d))
     finally:
         ingest.media_prep.prepare = _orig                     # type: ignore
+        ingest.media_prep.duet_labels = _orig_duet            # type: ignore
     print(f"\nALL PASS ({_checks} checks)")
     return 0
 

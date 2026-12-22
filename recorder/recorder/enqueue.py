@@ -140,6 +140,7 @@ class EnqueueClient:
                 priority   = priority,
                 group_key  = group_key,
                 split_seconds = self._split_seconds,
+                mark_duets = platform == "tiktok",
                 identifier_for = lambda out: _recorder_identifier(str(out)),
                 caption_for    = lambda out: (
                     caption if out == path

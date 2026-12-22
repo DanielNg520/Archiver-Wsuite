@@ -209,6 +209,24 @@ def album_caption_for(batch: list[Item]) -> str:
     return with_live_tag(caption) if is_tiktok_live(head) else caption
 
 
+def _duet_label(caption: str | None) -> str | None:
+    if not caption:
+        return None
+    _, sep, tail = caption.rpartition(" · ")
+    return tail if sep and tail in media_prep.DUET_LABELS else None
+
+
+def album_item_captions(batch: list[Item], header: str | None) -> list[str | None] | None:
+    """Per-item captions for a split album whose parts carry duet/solo labels;
+    the header stays on the first item (it already ends with that item's label)."""
+    if not is_split_group(batch[0].group_key):
+        return None
+    labels = [_duet_label(it.caption) for it in batch]
+    if not any(labels):
+        return None
+    return [header, *labels[1:]]
+
+
 def _suppress_duplicate(store: QueueStore, guard: DeletionGuard,
                         it: Item, twin_id: int) -> None:
     """Mark a claimed row as delivered-by-twin and remove its redundant copy.
@@ -549,10 +567,12 @@ async def drain_forever(
             log.debug("drain: album src=%s prio=%d docs=%s ids=%s",
                       head.source, head.priority, as_docs,
                       [it.id for it in present])
+            header = config.sanitizer.sanitize(album_caption_for(present))
             result = await send_strategy.send_album(
                 peer=peer,
                 file_paths=[it.file_path for it in present],
-                caption=config.sanitizer.sanitize(album_caption_for(present)),
+                caption=header,
+                item_captions=album_item_captions(present, header),
                 topic_id=topic_id,
                 as_documents=as_docs,
             )

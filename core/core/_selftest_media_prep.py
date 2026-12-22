@@ -977,6 +977,55 @@ def test_duet_converted_split(tmp: Path) -> None:
         p.unlink(missing_ok=True)
 
 
+def test_duet_labels(tmp: Path) -> None:
+    print("\n── duet labels ──")
+    solo = tmp / "labels_solo.mp4"
+    duet = tmp / "labels_duet.mp4"
+    black = tmp / "labels_black.mp4"
+    specs = [
+        (solo, "testsrc=size=240x320:rate=10:duration=4", None),
+        (duet, "testsrc=size=240x160:rate=10:duration=4", "pad=240:320:0:80:black"),
+        (black, "color=c=black:size=240x320:rate=10:duration=4", None),
+    ]
+    for path, src, vf in specs:
+        args = ["-y", "-f", "lavfi", "-i", src]
+        if vf is not None:
+            args += ["-vf", vf]
+        args += ["-c:v", "libx264", "-pix_fmt", "yuv420p", "-an", str(path)]
+        _ffmpeg(args)
+
+    check(
+        media_prep.duet_labels([solo, duet]) == ["solo", "duet"],
+        "duet_labels identifies solo and duet parts",
+    )
+    check(
+        media_prep.duet_labels([solo]) == [],
+        "duet_labels returns [] when no part has bars",
+    )
+    check(
+        media_prep._has_bars(black) is None,
+        "_has_bars returns None for all-black video",
+    )
+    check(
+        media_prep.duet_labels([black, duet]) == ["", "duet"],
+        "duet_labels leaves unknown part label empty",
+    )
+    check(
+        media_prep._has_bars(duet, deadline=time.monotonic() - 1) is None,
+        "_has_bars returns None when deadline has passed",
+    )
+    orig_budget = media_prep._LABEL_BUDGET_S
+    media_prep._LABEL_BUDGET_S = 0.0
+    try:
+        budget_res = media_prep.duet_labels([duet])
+    finally:
+        media_prep._LABEL_BUDGET_S = orig_budget
+    check(
+        budget_res == [],
+        "duet_labels returns [] when label budget is exhausted",
+    )
+
+
 def main() -> None:
     print("media_prep self-test")
     with tempfile.TemporaryDirectory() as d:
@@ -992,6 +1041,7 @@ def main() -> None:
             test_duet_split(tmp)
             test_duet_size_only_split(tmp)
             test_duet_converted_split(tmp)
+            test_duet_labels(tmp)
             test_split_via_cli(tmp)
             test_ingest_folder(tmp)
             test_delete_after_split_off(tmp)
