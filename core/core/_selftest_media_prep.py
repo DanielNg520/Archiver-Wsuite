@@ -12,6 +12,7 @@ Requires ffmpeg/ffprobe on PATH and the AutoSplitter sibling checkout (for the
 split test); both are part of the suite's normal toolchain.
 """
 
+import contextlib
 import json
 import os
 import re
@@ -720,6 +721,152 @@ def test_cleanup_split_debris(tmp: Path) -> None:
         check(p.exists(), f"non-debris survived: {p.name}")
 
 
+def test_race_source_retired_before_lock(tmp: Path) -> None:
+    print("\n── media_prep race: source retired before lock ──")
+    if media_prep._load_run_split() is None:
+        print("  (skipped: splitter unavailable)")
+        return
+    folder = tmp / "race_before_lock"
+    folder.mkdir(parents=True)
+    big = folder / "big.mp4"
+    make_video(big, seconds=20, vcodec="libx264", acodec="aac", bitrate="300k", gop=10)
+
+    orig_plan_cuts = media_prep._plan_cuts
+    inner_outputs: list[Path] = []
+
+    def _racing_plan_cuts(*args, **kwargs):
+        plan = orig_plan_cuts(*args, **kwargs)
+        media_prep._plan_cuts = orig_plan_cuts
+        inner = media_prep.prepare(big, split_seconds=6)
+        inner_outputs.extend(inner.outputs)
+        big.unlink()
+        return plan
+
+    media_prep._plan_cuts = _racing_plan_cuts
+    try:
+        outer = media_prep.prepare(big, split_seconds=6)
+    finally:
+        media_prep._plan_cuts = orig_plan_cuts
+
+    check(outer.busy, "outer prepare returns busy when source retired before lock")
+    check(not media_prep._split_backoff_path(big).exists(), "no backoff file created on busy")
+    check(len(inner_outputs) >= 3, f"inner prepare produced >=3 outputs (got {len(inner_outputs)})")
+    for p in inner_outputs:
+        check(p.exists(), f"inner output survived: {p.name}")
+
+
+def test_race_source_retired_during_split(tmp: Path) -> None:
+    print("\n── media_prep race: source retired during split ──")
+    if media_prep._load_run_split() is None:
+        print("  (skipped: splitter unavailable)")
+        return
+    folder = tmp / "race_during_split"
+    folder.mkdir(parents=True)
+    big = folder / "big.mp4"
+    make_video(big, seconds=20, vcodec="libx264", acodec="aac", bitrate="300k", gop=10)
+
+    first = media_prep.prepare(big, split_seconds=6)
+    check(first.ok and len(first.outputs) >= 3, f"first prepare produced >=3 outputs (got {len(first.outputs)})")
+    check(big.exists(), "source still present after first prepare")
+    first_bytes = {p: p.read_bytes() for p in first.outputs}
+
+    orig_run_split = media_prep._run_split_cache
+    partial = folder / f".{big.stem}_part000{big.suffix}"
+    called = False
+
+    def _failing_run_split(input_path, target_size_gb=None, output_dir=None, **kw):
+        nonlocal called
+        called = True
+        src = Path(input_path)
+        out_dir = Path(output_dir) if output_dir is not None else src.parent
+        (out_dir / f".{src.stem}_part000{src.suffix}").write_bytes(b"partial")
+        src.unlink()
+        raise RuntimeError("source gone")
+
+    media_prep._run_split_cache = _failing_run_split
+    try:
+        second = media_prep.prepare(big, split_seconds=6)
+    finally:
+        media_prep._run_split_cache = orig_run_split
+
+    check(called, "wrapped run_split was called")
+    check(not second.ok, "second prepare is not ok when splitter raises")
+    for p, data in first_bytes.items():
+        check(p.exists() and p.read_bytes() == data, f"first output intact: {p.name}")
+    check(not partial.exists(), f"hidden partial removed: {partial.name}")
+
+
+def test_split_for_upload_source_retired(tmp: Path) -> None:
+    print("\n── media_prep split_for_upload source retired ──")
+    folder = tmp / "upload_retired"
+    folder.mkdir(parents=True)
+    big = folder / "big.mp4"
+    big.write_bytes(b"dummy")
+    part = folder / f"{big.stem}_part000.mp4"
+    part.write_bytes(b"existing part")
+
+    orig_prep_lock = media_prep._prep_lock
+    orig_split = media_prep._split
+    split_calls = []
+
+    @contextlib.contextmanager
+    def _retiring_lock(src):
+        Path(src).unlink(missing_ok=True)
+        with orig_prep_lock(src) as acquired:
+            yield acquired
+
+    def _recording_split(*args, **kwargs):
+        split_calls.append((args, kwargs))
+        return orig_split(*args, **kwargs)
+
+    media_prep._prep_lock = _retiring_lock
+    media_prep._split = _recording_split
+    try:
+        res = media_prep.split_for_upload(big)
+    finally:
+        media_prep._prep_lock = orig_prep_lock
+        media_prep._split = orig_split
+
+    check(res is None, "split_for_upload returns None when source retired")
+    check(not split_calls, "splitter not called when source retired")
+    check(part.exists() and part.read_bytes() == b"existing part", "pre-existing part survived")
+
+
+def test_second_split_adds_no_rows(tmp: Path) -> None:
+    print("\n── register_media second split adds no rows ──")
+    if media_prep._load_run_split() is None:
+        print("  (skipped: splitter unavailable)")
+        return
+    from core import register_media
+
+    folder = tmp / "second_split"
+    folder.mkdir(parents=True)
+    big = folder / "big.mp4"
+    make_video(big, seconds=20, vcodec="libx264", acodec="aac", bitrate="300k", gop=10)
+    hour_ago = time.time() - 3600
+    os.utime(big, (hour_ago, hour_ago))
+
+    store = ItemStore.open(str(folder / "race.db"))
+    try:
+        register_media(
+            store, big, source="recorder", platform="tiktok", username="race",
+            split_seconds=6, identifier_for=lambda o: f"recorder_{o.stem}",
+        )
+        count1 = store.conn.execute("SELECT COUNT(*) FROM items").fetchone()[0]
+        check(count1 >= 3, f"first register_media inserted >=3 rows (got {count1})")
+
+        res2 = register_media(
+            store, big, source="recorder", platform="tiktok", username="race",
+            split_seconds=6, identifier_for=lambda o: f"recorder_{o.stem}",
+        )
+        count2 = store.conn.execute("SELECT COUNT(*) FROM items").fetchone()[0]
+        check(count2 == count1, f"second register_media added no rows ({count2} == {count1})")
+        check(not res2.any_inserted, "second result has any_inserted False")
+        check(res2.all_accounted, "second result has all_accounted True")
+    finally:
+        store.close()
+
+
 def test_split_backoff_env_and_prune(tmp: Path) -> None:
     print("\n── media_prep split backoff missing-splitter guard and prune ──")
     src = tmp / "envfail.mp4"
@@ -1053,6 +1200,10 @@ def main() -> None:
             test_kill_between_convert_and_split(tmp)
             test_split_backoff(tmp)
             test_cleanup_split_debris(tmp)
+            test_race_source_retired_before_lock(tmp)
+            test_race_source_retired_during_split(tmp)
+            test_split_for_upload_source_retired(tmp)
+            test_second_split_adds_no_rows(tmp)
             test_split_backoff_env_and_prune(tmp)
             test_recover_oversize_skips_backoff(tmp)
         finally:

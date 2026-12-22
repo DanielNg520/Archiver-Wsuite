@@ -3,7 +3,6 @@
 Single agent doc for this repo. Read first. Traps: `CLAUDE.md`. Architecture: `README.md`. Code map: `DESIGN.md`.
 
 ## Findings
-- F44 [high · 3 · 2026-12-07→2026-12-19] `core/core/media_prep.py`: a racing failed split deletes the other worker's published parts; recordings lost (verified).
 - F45 [medium · 2 · 2026-12-07→2026-12-19] `core/core/store.py`: `delete_failed_missing` erases lost-recording rows, so `ops health` reports nothing (verified).
 - F46 [medium · 1 · 2026-12-21→2026-12-21] `recorder/recorder/cli.py`: `/record` disables the recorder unit; a reboot or kill mid-recording leaves it off (verified by source).
 - F47 [medium · 1 · 2026-12-21→2026-12-21] `archiver/archiver/platforms.py`: failed TikTok walks close the full-history gate (verified by source).
@@ -86,7 +85,8 @@ Single agent doc for this repo. Read first. Traps: `CLAUDE.md`. Architecture: `R
 - In backoff, `prepare` returns `failed("split backoff: …")`, `split_for_upload` returns None, `recover_oversize_failed` skips the row without using its split slot.
 - Split failures and backoff refusals set `PrepResult.retry_later`; orphaned ingest never memoizes those, so the backoff alone decides the retry.
 - A missing AutoSplitter records no backoff; `.backoff` files 7 days past `until` are pruned on the next split failure.
-- Failed-split cleanup removes only parts with the source's extension.
+- Failed-split cleanup removes only parts with the source's extension, never parts published before that attempt.
+- `prepare` and `split_for_upload` recheck source size and mtime after `_prep_lock`; changed or gone means busy (or None), no backoff.
 - Cut plan (`_plan_cuts`): `_keyframes` scan, `_size_groups`, `_merge_short_groups`, `_cut_times` give midpoint cuts at size switches or jumps over 30s, plus steps inside groups.
 - The plan runs when `split_seconds > 0` or the file is over the ceiling, also on a converted file; without `split_seconds` the step is chunk-sized.
 - Groups under `_MIN_GROUP_S` (30s) merge into a neighbour, never across a jump; a lone keyframe after a jump at file end stays its own part.

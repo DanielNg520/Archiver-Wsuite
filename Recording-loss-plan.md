@@ -4,7 +4,7 @@ Temporary file, indexed in `AGENTS.md` Carryover. One part per session, in order
 Code is written through TriAPI; Claude plans, checks and applies. TriAPI cost per part is not estimated.
 
 ## Progress
-- [ ] Session 1: archiver deletes recorder parts (F44)
+- [x] Session 1: archiver deletes recorder parts (F44)
 - [ ] Session 2: lost recordings visible in health (F45)
 - [ ] Session 3: `/record` leaves recorder off (F46)
 - [ ] Session 4: failed TikTok scans count as complete (F47)

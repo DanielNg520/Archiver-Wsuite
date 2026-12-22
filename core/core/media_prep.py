@@ -585,15 +585,25 @@ def _segment_parts(src: Path) -> list[Path]:
     return [src.parent / ln.strip() for ln in lines if ln.strip()]
 
 
-def _cleanup_split_debris(src: Path) -> None:
+def _published_parts(src: Path) -> frozenset[Path]:
+    """Existing non-hidden <stem>_partNNN*<ext> files beside src."""
+    stem = glob.escape(src.stem)
+    ext = glob.escape(src.suffix)
+    return frozenset(src.parent.glob(f"{stem}_part[0-9][0-9][0-9]*{ext}"))
+
+
+def _cleanup_split_debris(src: Path, keep: frozenset[Path] = frozenset()) -> None:
     """Remove a failed split's partial parts + segment list so a retry (or the
-    next sweep) starts clean and nothing half-written gets enqueued."""
+    next sweep) starts clean and nothing half-written gets enqueued. Paths in
+    `keep` are spared so pre-existing published parts survive."""
     stem = glob.escape(src.stem)
     ext = glob.escape(src.suffix)
     # Published parts and AutoSplitter's hidden in-progress parts alike.
     for pattern in (f"{stem}_part[0-9][0-9][0-9]*{ext}",
                     f".{stem}_part[0-9][0-9][0-9]*{ext}"):
         for stray in src.parent.glob(pattern):
+            if stray in keep:
+                continue
             _unlink(stray)
     _unlink(src.parent / f"{src.stem}_segments.txt")
     _unlink(src.parent / f".{src.stem}_segments.txt")
@@ -897,6 +907,7 @@ def _split(src: Path, chunk_bytes: int | None = None,
 
 def _split_in_process(run_split, src: Path, target_gib: float,
                       cut_times: list[float] | None = None) -> list[Path] | None:
+    published = _published_parts(src)
     try:
         result = run_split(
             input_path=str(src),
@@ -906,12 +917,12 @@ def _split_in_process(run_split, src: Path, target_gib: float,
         )
     except Exception as e:   # AutoSplitter raises ValueError/RuntimeError
         log.warning("media_prep: AutoSplitter failed on %s: %s", src.name, e)
-        _cleanup_split_debris(src)
+        _cleanup_split_debris(src, keep=published)
         return None
     if not result.integrity_ok or not result.parts:
         log.warning("media_prep: AutoSplitter integrity check FAILED on %s — "
                     "discarding parts", src.name)
-        _cleanup_split_debris(src)
+        _cleanup_split_debris(src, keep=published)
         return None
     _unlink(src.parent / f"{src.stem}_segments.txt")
     if cut_times:
@@ -933,6 +944,7 @@ def _split_via_cli(cli: str, src: Path, target_gib: float) -> list[Path] | None:
     # run_split still takes an explicit output_dir; only the CLI dropped it.)
     # We deliberately do NOT pass --remove-original: media_prep owns retiring the
     # source after its outputs are registered, so the split must leave it in place.
+    published = _published_parts(src)
     cmd = [
         cli, str(src),
         "--size", repr(target_gib), "--size-unit", "GiB",
@@ -942,18 +954,18 @@ def _split_via_cli(cli: str, src: Path, target_gib: float) -> list[Path] | None:
                            timeout=_CONVERT_TIMEOUT_S)
     except (OSError, subprocess.SubprocessError) as e:
         log.warning("media_prep: AutoSplitter CLI failed on %s: %s", src.name, e)
-        _cleanup_split_debris(src)
+        _cleanup_split_debris(src, keep=published)
         return None
     if r.returncode != 0:
         log.warning("media_prep: AutoSplitter CLI rc=%d on %s (integrity?): %s",
                     r.returncode, src.name, (r.stderr or "").strip()[:300])
-        _cleanup_split_debris(src)
+        _cleanup_split_debris(src, keep=published)
         return None
     parts = _segment_parts(src)
     if not parts or not all(p.exists() and p.stat().st_size > 0 for p in parts):
         log.warning("media_prep: AutoSplitter CLI produced no usable parts for "
                     "%s — discarding", src.name)
-        _cleanup_split_debris(src)
+        _cleanup_split_debris(src, keep=published)
         return None
     _unlink(src.parent / f"{src.stem}_segments.txt")
     log.info("media_prep: split %s → %d part(s) of <=%.2f GiB (cli)",
@@ -1018,18 +1030,34 @@ _SPLIT_BACKOFF_MAX_S = 24 * 3600      # cap; the delay doubles per failure
 _SPLIT_BACKOFF_PRUNE_S = 7 * 24 * 3600  # prune stale files 7 days past `until`
 
 
+def _source_sig(src: Path) -> list[int] | None:
+    try:
+        st = src.stat()
+    except OSError:
+        return None
+    return [st.st_size, st.st_mtime_ns]
+
+
+def _source_changed(src: Path, sig: list[int] | None) -> bool:
+    """True if src disappeared or changed since sig was taken before the lock,
+    meaning another worker already processed or replaced it."""
+    return sig is None or _source_sig(src) != sig
+
+
 def _split_backoff_path(src: Path) -> Path:
     return paths.locks_dir() / f"prep-{_prep_key(src)}.backoff"
 
 
 def _split_backoff_state(src: Path) -> dict | None:
     """Backoff state for src's CURRENT bytes, or None (no failure, or the file changed since)."""
+    sig = _source_sig(src)
+    if sig is None:
+        return None
     try:
         data = json.loads(_split_backoff_path(src).read_text(encoding="utf-8"))
-        st = src.stat()
     except (OSError, ValueError):
         return None
-    if not isinstance(data, dict) or data.get("sig") != [st.st_size, st.st_mtime_ns]:
+    if not isinstance(data, dict) or data.get("sig") != sig:
         return None
     return data
 
@@ -1071,13 +1099,12 @@ def _record_split_failure(src: Path) -> None:
     raw_failures = state.get("failures", 0) if state is not None else 0
     prior = raw_failures if isinstance(raw_failures, int) and not isinstance(raw_failures, bool) else 0
     failures = max(0, prior) + 1
-    try:
-        st = src.stat()
-    except OSError:
+    sig = _source_sig(src)
+    if sig is None:
         return
     delay = min(_SPLIT_BACKOFF_BASE_S * 2 ** (failures - 1), _SPLIT_BACKOFF_MAX_S)
     payload = {
-        "sig": [st.st_size, st.st_mtime_ns],
+        "sig": sig,
         "failures": failures,
         "until": time.time() + delay,
     }
@@ -1115,6 +1142,7 @@ def prepare(path: Path, *, split_seconds: float | None = None) -> PrepResult:
     if path.suffix.lower() not in PREP_VIDEO_EXTS:
         return PrepResult.passthrough(path)        # images / non-video untouched
 
+    sig = _source_sig(path)
     ceiling = max_upload_bytes()
     chunk_target = split_chunk_bytes()
 
@@ -1143,6 +1171,10 @@ def prepare(path: Path, *, split_seconds: float | None = None) -> PrepResult:
             return PrepResult.passthrough(path)
         with _prep_lock(path) as acquired:
             if not acquired:
+                return PrepResult.busy_()
+            if _source_changed(path, sig):
+                log.info("media_prep: %s changed or gone before lock acquired "
+                         "— skipping this cycle", path.name)
                 return PrepResult.busy_()
             wait = split_backoff_wait(path)
             if wait > 0:
@@ -1188,6 +1220,10 @@ def prepare(path: Path, *, split_seconds: float | None = None) -> PrepResult:
     with _prep_lock(path) as acquired:
         if not acquired:
             log.info("media_prep: %s already being prepared by another worker "
+                     "— skipping this cycle", path.name)
+            return PrepResult.busy_()
+        if _source_changed(path, sig):
+            log.info("media_prep: %s changed or gone before lock acquired "
                      "— skipping this cycle", path.name)
             return PrepResult.busy_()
         wait = split_backoff_wait(path)
@@ -1284,10 +1320,15 @@ def split_for_upload(path: Path) -> list[Path] | None:
     document path, whose source file prepare() deliberately leaves untouched
     (its outputs are the converted copies, not the original). The caller owns
     registering the parts and retiring the source."""
+    sig = _source_sig(path)
     with _prep_lock(path) as acquired:
         if not acquired:
             log.info("media_prep: %s busy (another worker) — split skipped",
                      path.name)
+            return None
+        if _source_changed(path, sig):
+            log.info("media_prep: %s changed or gone before lock acquired "
+                     "— split skipped", path.name)
             return None
         wait = split_backoff_wait(path)
         if wait > 0:
