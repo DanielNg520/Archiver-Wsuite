@@ -128,7 +128,8 @@ Single agent doc for this repo. Read first. Traps: `CLAUDE.md`. Architecture: `R
 - Parts that mix solo and duet carry one header configuration and switch in-band.
 - Telegram draws a mixed part at one size, so solo after duet looks stretched, with one listed configuration or several (owner's phone, trials C and F, 2026-12-22).
 - A mixed part declares its first frames' size, so a short group merged into the one before distorts only itself; hence no forward merge.
-- Seam: a periodic cut landing inside a merged short group opens a part with it and distorts that part.
+- A periodic cut that would open a part on another size moves later to the group's own size, or is dropped near the group's end (`_settle_cut`).
+- Seam: past `_MAX_CUT_SHIFT_S` (60s) that cut stays put, so consecutive short groups of other sizes can still distort one part.
 - Alternating short groups can merge into a long mixed part.
 - Lost display times (pts equal dts) are repairable without re-encoding: k-th displayed frame's time = decode time 2 packets later, order from H.264 picture order counts.
 - A part whose header lists the wrong width decodes to black garbage; correcting the SPS, `avc1` and `tkhd` width in the header restores it.
@@ -208,14 +209,14 @@ Single agent doc for this repo. Read first. Traps: `CLAUDE.md`. Architecture: `R
 
 ## Carryover
 
-### Next: queue, one session each, in order (start here)
-- Code changes go through TriAPI dispatch; autosplitter is the sibling repo `../autosplitter`, imported in-process.
-- Next step: S5.
+### Next (start here)
+- The code queue is empty; next is the recording-loss plan below, which waits on the owner's Wi-Fi.
+- Autosplitter is the sibling repo `../autosplitter`, imported in-process.
+- Restart gates and splitter trap:
   - Recorder restart gate: no ffmpeg/ffprobe child of the recorder other than yt-dlp's (post-capture convert or split); a live capture may be cut, the startup sweep queues it.
   - Dispatcher restart gate: no row `sending`. Each restart command must be conditional on its check.
   - Archiver: the X lane rarely rests; an all-lanes-resting gate did not fire in about 100 minutes. A restart cuts downloads in progress.
   - Trap: parts cut by the old splitter can end in a phantom ~15s audio duration; `run_split` then falls back to the direct route and keeps several configurations.
-- S5, small: `_plan_cuts` must not place a periodic cut inside a merged short group (Seam above); move the cut to the group's edge.
 
 ### [Recording-loss-plan.md](Recording-loss-plan.md) - Active, separate plan
 - Left: owner Wi-Fi, history re-run, cleanup. Delete the file when all are done (owner, 2026-12-21).

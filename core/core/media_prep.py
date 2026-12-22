@@ -44,6 +44,7 @@ split_group_key so the dispatcher ships them as a single ordered album.
 
 from __future__ import annotations
 
+import bisect
 import contextlib
 import glob
 import hashlib
@@ -613,6 +614,7 @@ _KEYFRAME_SCAN_TIMEOUT_S = 600  # ffprobe keyframe scan timeout; a 4 h file scan
 _KEYFRAME_JUMP_S = 30.0  # a keyframe this much later than the previous one starts a new group
 _MIN_GROUP_S = 30.0  # shorter size groups merge into the group before them
 _MIN_TAIL_FRACTION = 0.05  # no duration cut closer than step_s * this to a group's end
+_MAX_CUT_SHIFT_S = 60.0  # a periodic cut moves at most this much later to open on its group's size
 
 
 def _keyframes(path: Path) -> list[tuple[float, int, int]] | None:
@@ -751,12 +753,36 @@ def _merge_short_groups(groups: list[_SizeGroup]) -> list[_SizeGroup]:
     return out
 
 
-def _cut_times(groups: list[_SizeGroup], step_s: float) -> list[float]:
+def _settle_cut(cut: float, g: _SizeGroup, own: list[tuple[float, int, int]],
+                opening: int, tail: float) -> float | None:
+    """Adjust a periodic cut to open on the group's size, or return None to drop it."""
+    _, w, h = own[opening]
+    if (w, h) == (g.width, g.height):
+        return cut
+    nxt = next(
+        (j for j in range(opening + 1, len(own))
+         if (own[j][1], own[j][2]) == (g.width, g.height)),
+        None,
+    )
+    if nxt is None:
+        return None if g.last - cut <= _MAX_CUT_SHIFT_S else cut
+    shifted = (own[nxt - 1][0] + own[nxt][0]) / 2
+    if shifted - cut > _MAX_CUT_SHIFT_S:
+        return cut
+    if shifted >= g.last - tail:
+        return None
+    return shifted
+
+
+def _cut_times(groups: list[_SizeGroup], step_s: float,
+               keyframes: list[tuple[float, int, int]]) -> list[float]:
     """Ascending cut times: the midpoint between each group's last keyframe
     and the next group's start keyframe (the segment muxer measures cut
     times from the file's first timestamp, not 0, so cutting at start can
     miss the keyframe and land one late), plus periodic cuts inside each
-    group kept away from its end."""
+    group kept away from its end. A periodic cut that would open a part on
+    another size moves later (at most _MAX_CUT_SHIFT_S) or is dropped,
+    because the part would be drawn distorted."""
     if not groups:
         return []
     cuts: list[float] = [
@@ -764,13 +790,32 @@ def _cut_times(groups: list[_SizeGroup], step_s: float) -> list[float]:
     ]
     if step_s > 0:
         tail = step_s * _MIN_TAIL_FRACTION
+        stamps = [k[0] for k in keyframes]
         for g in groups:
+            lo = bisect.bisect_left(stamps, g.start)
+            hi = bisect.bisect_right(stamps, g.last)
+            own = keyframes[lo:hi]
+            own_stamps = stamps[lo:hi]
+            last_op = -1
             k = 1
             t = g.start + step_s
             while t < g.last - tail:
-                cuts.append(t)
+                cut = t
                 k += 1
                 t = g.start + k * step_s
+                opening = bisect.bisect_left(own_stamps, cut)
+                if opening >= len(own):
+                    cuts.append(cut)
+                    continue
+                final = _settle_cut(cut, g, own, opening, tail)
+                if final is None:
+                    continue
+                op = (bisect.bisect_left(own_stamps, final)
+                      if final != cut else opening)
+                if op == last_op:
+                    continue
+                last_op = op
+                cuts.append(final)
     cuts.sort()
     return cuts
 
@@ -793,7 +838,7 @@ def _plan_cuts(src: Path, size: int, duration: float,
     else:
         step = duration * split_chunk_bytes() / size if duration > 0 and size > 0 else 0.0
     groups = _merge_short_groups(_size_groups(keyframes))
-    cuts = _cut_times(groups, step)
+    cuts = _cut_times(groups, step, keyframes)
     if len(groups) > 1:
         log.info("media_prep: %s has %d size group(s) → %d part(s)",
                  src.name, len(groups), len(cuts) + 1)

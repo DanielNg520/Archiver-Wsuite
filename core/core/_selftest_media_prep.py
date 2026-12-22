@@ -994,13 +994,59 @@ def test_cut_times() -> None:
     def grp(start, last, size):
         return media_prep._SizeGroup(start, last, size[0], size[1])
 
-    check(media_prep._cut_times([grp(0, 100, S)], 30) == [30, 60, 90],
-          "single group step cuts")
-    check(media_prep._cut_times([grp(0, 2, S), grp(4, 6, D)], 0) == [3.0],
-          "step 0 gives midpoint switch cut only")
-    check(media_prep._cut_times([grp(0, 25, S), grp(30, 50, D)], 10)
+    def kfs(start, end, size, step=2):
+        return [(t, size[0], size[1]) for t in range(start, end + 1, step)]
+
+    check(media_prep._cut_times([grp(0, 100, S)], 30, kfs(0, 100, S))
+          == [30, 60, 90], "single group step cuts")
+    check(media_prep._cut_times(
+        [grp(0, 2, S), grp(4, 6, D)], 0, kfs(0, 2, S) + kfs(4, 6, D))
+          == [3.0], "step 0 gives midpoint switch cut only")
+    check(media_prep._cut_times(
+        [grp(0, 25, S), grp(30, 50, D)], 10, kfs(0, 25, S) + kfs(30, 50, D))
           == [10, 20, 27.5, 40], "step cuts with midpoint switch cut")
-    check(media_prep._cut_times([], 10) == [], "no groups")
+    check(media_prep._cut_times([], 10, []) == [], "no groups")
+
+    kf_run = kfs(0, 28, S) + kfs(30, 48, D) + kfs(50, 100, S)
+    check(media_prep._cut_times([grp(0, 100, S)], 30, kf_run)
+          == [49.0, 60, 90], "cut moved past absorbed 20 s run")
+
+    kf_blip = kfs(0, 28, S) + [(30, *D)] + kfs(32, 100, S)
+    check(media_prep._cut_times([grp(0, 100, S)], 30, kf_blip)
+          == [31.0, 60, 90], "cut moved past single-keyframe blip")
+
+    kf_second = (kfs(0, 60, S) + kfs(70, 98, D)
+                 + kfs(100, 118, S) + kfs(120, 170, D))
+    check(media_prep._cut_times(
+        [grp(0, 60, S), grp(70, 170, D)], 30, kf_second)
+          == [30, 65.0, 119.0, 130, 160], "cut moved in second group")
+
+    kf_tail = kfs(0, 28, S) + kfs(30, 48, D) + [(50, *S)]
+    check(media_prep._cut_times([grp(0, 50, S)], 30, kf_tail) == [],
+          "moved cut near group end dropped")
+
+    kf_drop = kfs(0, 28, S) + kfs(30, 60, D)
+    check(media_prep._cut_times([grp(0, 60, S)], 30, kf_drop) == [],
+          "no matching keyframe dropped when <= 60 s left")
+
+    kf_keep = kfs(0, 28, S) + kfs(30, 100, D)
+    check(media_prep._cut_times([grp(0, 100, S)], 30, kf_keep) == [30],
+          "no matching keyframe kept when > 60 s left")
+
+    kf_far = kfs(0, 98, S) + kfs(100, 168, D) + kfs(170, 200, S)
+    check(media_prep._cut_times([grp(0, 200, S)], 100, kf_far) == [100],
+          "cut move over max shift unchanged")
+
+    kf_gap = [(t, *S) for t in (0, 10, 30, 40, 50)]
+    check(media_prep._cut_times([grp(0, 50, S)], 10, kf_gap) == [10, 20, 40],
+          "cuts sharing opening keyframe keep first")
+
+    kf_merged = kfs(0, 24, S) + kfs(26, 44, D) + kfs(46, 100, S)
+    merged = media_prep._merge_short_groups(media_prep._size_groups(kf_merged))
+    cuts = media_prep._cut_times(merged, 30, kf_merged)
+    check(bool(cuts) and all(
+        next(k for k in kf_merged if k[0] >= c)[1:] == S for c in cuts),
+        "merged duet cuts land on solo keyframes")
 
 
 def test_merge_short_groups() -> None:
