@@ -966,9 +966,12 @@ def test_size_groups() -> None:
     check(run([(0, *S), (2, *S), (3, *B), (200, *D), (202, *D)])
           == [(0, 3, S), (200, 202, D)], "blip then jump")
     check(run([(0, *S), (2, *S), (200, *B), (202, *D), (204, *D)])
-          == [(0, 2, S), (200, 204, D)], "jump then blip")
+          == [(0, 2, S), (200, 200, B), (202, 204, D)],
+          "jump then blip is its own group")
     check(run([(0, *B), (2, *S), (4, *S)])
-          == [(0, 4, S)], "leading blip")
+          == [(0, 0, B), (2, 4, S)], "leading blip is its own group")
+    check(run([(0, *B), (2, *D), (4, *S), (6, *S)])
+          == [(0, 2, B), (4, 6, S)], "leading blip extended by next blip")
     check(run([(0, *S), (2, *S), (4, *B)])
           == [(0, 4, S)], "trailing blip")
     check(run([(0, *S), (2, *S), (3, *B), (4, *S), (6, *S)])
@@ -1014,7 +1017,7 @@ def test_merge_short_groups() -> None:
     check(run([grp(0, 100, S), grp(102, 110, D), grp(112, 200, S)])
           == [(0, 200, S)], "short middle merges into prev then joins next")
     check(run([grp(0, 10, D), grp(12, 200, S)])
-          == [(0, 200, S)], "short leading merges into next")
+          == [(0, 10, D), (12, 200, S)], "short leading stays separate")
     check(run([grp(0, 100, S), grp(300, 300, D)])
           == [(0, 100, S), (300, 300, D)],
           "short group after jump stays separate")
@@ -1024,6 +1027,15 @@ def test_merge_short_groups() -> None:
     check(run([grp(0, 100, S), grp(102, 110, D), grp(300, 400, S)])
           == [(0, 110, S), (300, 400, S)],
           "short middle merges into prev, jump blocks next")
+    check(run([grp(0, 10, D), grp(12, 30, S), grp(32, 900, D)])
+          == [(0, 900, D)],
+          "short leading absorbs short middle then joins long")
+    check(run([grp(0, 100, S), grp(300, 310, D), grp(312, 400, S)])
+          == [(0, 100, S), (300, 310, D), (312, 400, S)],
+          "short group after jump does not merge into next")
+    check(run([grp(0, 100, S), grp(102, 120, D), grp(140, 200, S)])
+          == [(0, 100, S), (102, 120, D), (140, 200, S)],
+          "length spans to next start when adjacent")
     check(run([]) == [], "empty")
 
 

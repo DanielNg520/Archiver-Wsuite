@@ -673,12 +673,13 @@ class _SizeGroup:
 
 def _size_groups(keyframes: list[tuple[float, int, int]]) -> list[_SizeGroup]:
     """Group consecutive same-size keyframes into segments, each cut at its
-    first keyframe. When there is more than one run, any run of exactly one
-    keyframe is a switch "blip": it joins the group before it, or, at the file
-    start or right after a timestamp jump, becomes the start of the group
-    after it, so a jump never lands inside a part. A timestamp jump always
-    forces a new group even when the size is unchanged. A trailing blip
-    right after a jump becomes its own group."""
+    first keyframe. A run of exactly one keyframe is a switch "blip": it joins
+    the group before it when one exists and no timestamp jump separates them.
+    Otherwise (at the file start or right after a jump) it becomes its own
+    group with its own size, so it never opens a longer group of another size
+    and forces that whole part to draw at the wrong size. A following blip
+    extends that group by the same rule. A timestamp jump always forces a new
+    group even when the size is unchanged."""
     if not keyframes:
         return []
 
@@ -695,43 +696,30 @@ def _size_groups(keyframes: list[tuple[float, int, int]]) -> list[_SizeGroup]:
         prev = kf
 
     groups: list[_SizeGroup] = []
-    pending: float | None = None      # blip waiting to open the next group
     for jumped, run in runs:
         start, width, height = run[0]
         last = run[-1][0]
-        joinable = bool(groups) and not jumped and pending is None
-        if len(run) == 1 and len(runs) > 1:
+        joinable = bool(groups) and not jumped
+        if len(run) == 1 and joinable:
             # Blip: extend the group before it; with none (file start or
-            # after a jump) it becomes the start of the group after it, so a
-            # jump never lands inside a part.
-            if joinable:
-                g = groups[-1]
-                groups[-1] = _SizeGroup(g.start, last, g.width, g.height)
-            elif pending is None:
-                pending = start
-            continue
-        if joinable and (groups[-1].width, groups[-1].height) == (width, height):
+            # after a jump) it falls through to become its own group, so it
+            # never opens a longer group of another size.
+            g = groups[-1]
+            groups[-1] = _SizeGroup(g.start, last, g.width, g.height)
+        elif joinable and (groups[-1].width, groups[-1].height) == (width, height):
             g = groups[-1]
             groups[-1] = _SizeGroup(g.start, last, g.width, g.height)
         else:
-            groups.append(_SizeGroup(start if pending is None else pending,
-                                     last, width, height))
-            pending = None
-    if pending is not None:           # only blips after the last group
-        if groups:
-            groups.append(_SizeGroup(pending, keyframes[-1][0],
-                                     keyframes[-1][1], keyframes[-1][2]))
-        else:
-            groups.append(_SizeGroup(pending, keyframes[-1][0],
-                                     keyframes[0][1], keyframes[0][2]))
+            groups.append(_SizeGroup(start, last, width, height))
     return groups
 
 
 def _merge_short_groups(groups: list[_SizeGroup]) -> list[_SizeGroup]:
-    """Merge groups shorter than _MIN_GROUP_S into an adjacent neighbour
-    when no jump separates them, preferring the previous group. Coalesces
-    adjacent same-size groups without a jump after merging, repeating until
-    no short group can merge."""
+    """Merge groups shorter than _MIN_GROUP_S into the previous group when no
+    jump separates them. Never merges forward, so a short group cannot open a
+    longer group of another size and distort frames after it; with no previous
+    neighbour it stays as it is. Coalesces adjacent same-size groups without a
+    jump after merging, repeating until no short group can merge."""
     out = list(groups)
     while True:
         for i, g in enumerate(out):
@@ -744,12 +732,8 @@ def _merge_short_groups(groups: list[_SizeGroup]) -> list[_SizeGroup]:
                 out[i - 1 : i + 1] = [
                     _SizeGroup(min(n.start, g.start), max(n.last, g.last), n.width, n.height)
                 ]
-            elif has_next:
-                n = out[i + 1]
-                out[i : i + 2] = [
-                    _SizeGroup(min(n.start, g.start), max(n.last, g.last), n.width, n.height)
-                ]
             else:
+                # Never merge forward: a short group must not open the next part.
                 continue
             coalesced: list[_SizeGroup] = [out[0]]
             for item in out[1:]:

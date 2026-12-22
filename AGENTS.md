@@ -120,19 +120,19 @@ Single agent doc for this repo. Read first. Traps: `CLAUDE.md`. Architecture: `R
 - `prepare` and `split_for_upload` recheck source size and mtime after `_prep_lock`; changed or gone means busy (or None), no backoff.
 - Cut plan (`_plan_cuts`): `_keyframes` scan, `_size_groups`, `_merge_short_groups`, `_cut_times` give midpoint cuts at size switches or jumps over 30s, plus steps inside groups.
 - The plan runs when `split_seconds > 0` or the file is over the ceiling, also on a converted file; without `split_seconds` the step is chunk-sized.
-- Groups under `_MIN_GROUP_S` (30s) merge into a neighbour, never across a jump; a lone keyframe after a jump at file end stays its own part.
+- Groups under `_MIN_GROUP_S` (30s) merge into the group before, never forward and never across a jump; a short opening group stays its own part.
 - CLI splitter fallback ignores the cut plan and logs a warning; live splits import AutoSplitter in-process.
 - A recording within the ceiling that needs no cut but changes decoder configuration gets one cut past its end, so AutoSplitter rewrites it as a single `_part000`.
 - That check (`_has_extradata_switch`) runs only in recorder split mode; other videos with several configurations pass through as is.
-- A single-keyframe size run counts as a switch blip and merges; a genuine one-keyframe duet is indistinguishable.
+- A single-keyframe size run counts as a switch blip and merges into the group before; a genuine one-keyframe duet is indistinguishable.
 - Recorder splits: `register_media(mark_duets=True)` appends `media_prep.duet_labels` to part captions; code still sends them per album item (F53).
 - Trap: the segment muxer measures cut times from the file's first timestamp, not raw pts, hence midpoint cuts; gaps under two keyframe intervals tolerate little offset (unverified).
 - Trap: a plan of `[]` clears `duration_split`, so a file barely over `split_seconds` with one size group passes whole.
 - Parts that mix solo and duet carry one header configuration and switch in-band.
-- Telegram shows a mixed part smoothly but at one size: solo after duet looks stretched sideways (owner's phone, trial C, 2026-12-22).
-- A mixed part declares its first frames' size: a short group merged into the one before distorts only itself; one opening a part distorts all that follows.
+- Telegram draws a mixed part at one size, so solo after duet looks stretched, with one listed configuration or several (owner's phone, trials C and F, 2026-12-22).
+- A mixed part declares its first frames' size, so a short group merged into the one before distorts only itself; hence no forward merge.
+- Seam: a periodic cut landing inside a merged short group opens a part with it and distorts that part.
 - Alternating short groups can merge into a long mixed part.
-- Ask owner: after trials D (duet in the middle) and E (duet first), keep a short opening group as its own part instead of merging it forward?
 - Trap: ptr.k04 parts from `1797449127` lost their display times (F54 damage); never use them as playback samples.
 - Trap: ffmpeg's concat demuxer does not reproduce several decoder configurations; append FLV bytes past the 13-byte header, both clips written with `-flvflags no_duration_filesize`.
 - Seam: an old splitter without `cut_times` raises TypeError; `_split_in_process` treats it as a split failure and records backoff.
@@ -151,7 +151,7 @@ Single agent doc for this repo. Read first. Traps: `CLAUDE.md`. Architecture: `R
 - Single silent videos stay Telegram GIFs; only album items get `nosound_video=True` (owner, 2026-12-11).
 - `unsorted/` `HMd2fxGWMAAJ_S6.jpg` and `photo_6199662636559962635_y.jpg` stay as-is; their sort warnings are expected (owner, 2026-12-11).
 - Duet cut plan: a trailing post-jump scrap stays its own part, even with fewer streams (owner, 2026-12-21).
-- Duet cut plan: duet/solo groups shorter than ~30s merge into a neighbour (owner, 2026-12-21).
+- Duet cut plan: duet/solo groups shorter than ~30s merge into the group before them (owner, 2026-12-21).
 - Duet/solo is decided per part by solid top/bottom bars outside the stream (cropdetect), not encoded width (owner, 2026-12-21).
 - Only a live containing a duet part is marked, in the album caption; all-solo lives stay unmarked (owner, 2026-12-21).
 - Measured: ptr.k04 duet parts are 720x1280 with picture 720x652 at y=314; solo 640x1280 has no bars.
