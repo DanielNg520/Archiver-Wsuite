@@ -3,6 +3,9 @@
 Single agent doc for this repo. Read first. Traps: `CLAUDE.md`. Architecture: `README.md`. Code map: `DESIGN.md`.
 
 ## Findings
+- F49 [high · 1 · 2026-12-22→2026-12-22] `platforms.py` TikTok: 10 dead videos (3 dead photo posts) stop every walk; older posts never tried, cutoff held (verified).
+- F50 [medium · 1 · 2026-12-22→2026-12-22] `platforms.py` `_download_photo_posts`: format-less video post saves nothing, exit 0, walk completes, post lost (verified path; TikTok trigger suspected).
+- F51 [medium · 1 · 2026-12-22→2026-12-22] `platforms.py` `_open_walk`: auth-failed attempts count as resume walks, re-enabling X `abort:N` before the gap is fetched (verified).
 - F39 [medium · 2 · 2026-12-04→2026-12-04] `recorder record` (bot `/record`): hung hours after `InstanceLock`, before `tiktok.lock`; cause unknown (verified). Next time: `kill -USR1 <pid>`, read `~/.local/log/record/<handle>.log`.
 
 ## Commands
@@ -54,7 +57,7 @@ Single agent doc for this repo. Read first. Traps: `CLAUDE.md`. Architecture: `R
 - `download()` sets `Platform.last_incomplete`; an incomplete walk returns `partial`, keeps the full-history gate open and still advances `last_run`, which is scan order (owner, 2026-12-21).
 - Meta `open_walk:<platform>:<user>` (`<cutoff>:<count>`) is written before each walk and cleared on completion; `_compute_date_min` never passes the held cutoff.
 - `partial` counts as success for the loop exit code and the Instagram daily cycle; the daily report lists the user as failed.
-- TikTok walks skip bad videos and stop after 10 failures; permanently unavailable videos never make a walk incomplete (`_classify_ytdlp_errors`).
+- TikTok walks skip bad videos and stop after 10 failures, permanent ones included (F49); test: `archiver._selftest_incomplete_walk`.
 - TikTok photo posts: yt-dlp's `match_filter` collects audio-only posts and skips them; gallery-dl then fetches each by its own URL (300s limit, stops after 3 straight failures).
 - A photo post enters the yt-dlp archive only once its images are saved; a failed one makes the walk incomplete, a removed one does not.
 - Trap: yt-dlp profile entries carry `timestamp`, not `upload_date`, so `daterange` alone opens every old unarchived post; the `match_filter` applies the cutoff first.
@@ -198,7 +201,7 @@ Single agent doc for this repo. Read first. Traps: `CLAUDE.md`. Architecture: `R
 - **Seam:** In `single` mode with `ARCHIVER_MAX_CONCURRENT_PLATFORMS>0`, quiet sleep holds the platform semaphore (default 0 and `lanes` unaffected).
 - **Seam:** `maybe_refresh_instagram_cookies` runs each Instagram lane tick (hourly), rolling `should_refresh_cookies` more often in the 12-48h window (skipped in hybrid mode, live default).
 
-Last audit: 2026-12-21 wrap-up (audited through `7ed9d91`; 0 new findings).
+Last audit: 2026-12-22 wrap-up (audited through `c7f9fc5`; 3 new findings).
 
 - Telethon-internal auto-reconnect re-sends the pending ping, so only the manual `_force_reconnect` path needed the `_ping` reset (source read, Telethon 1.45).
 - 2026-11-28 07:01 failure, reconnect, successful retry is the healthy order.

@@ -9,39 +9,18 @@ Code is written through TriAPI; Claude plans, checks and applies. TriAPI cost pe
 - [x] Session 3: `/record` leaves recorder off (F46)
 - [x] Session 4: failed TikTok scans count as complete (F47)
 - [x] Session 5: TikTok photo pass times out (F48)
-- [ ] Owner: Wi-Fi (waits until the owner is home; does not block Session 5)
+- [ ] Session 6: walk gaps F49, F50, F51 (before the full-history re-run)
+- [ ] Owner: Wi-Fi (waits until the owner is home; does not block Session 6)
 - [ ] Last, before Cleanup: re-run full history for the users in the list
 - [ ] Cleanup
 
-## Session 1: archiver deletes the recorder's finished parts
-- Cause: in `core/core/media_prep.py`, the second worker probes before the lock and splits after the source is retired.
-- Its failed split runs `_cleanup_split_debris`, which deletes the first worker's published parts. Reproduced on a synthetic clip.
-- Repro: wrap `_plan_cuts` so a full `prepare` plus source delete runs inside it; the outer `prepare` then deletes the parts.
-- Fix 1: `prepare` (both lock sites) and `split_for_upload` recheck after locking that the source exists and is unchanged.
-- If not, `prepare` returns busy and `split_for_upload` returns `None`, with no backoff recorded.
-- Fix 2: cleanup never deletes published parts that existed before this attempt; hidden partials are still cleaned.
-- Tests, both failing on current code: source gone before the lock; source deleted during the second split.
-- Check `_publish_parts` in `~/Documents/Coding/autosplitter`: its error path also deletes published parts. A fix there is its own commit.
-- Remaining: a second split can succeed and repeat work; confirm by test that dedup suppresses the copies.
-
-## Session 2: make lost recordings visible
-- Dispatcher housekeeping calls `delete_failed_missing` (`core/core/store.py`), so health shows 0 failed after a loss.
-- Save count, last file and time for recorder rows in the existing `meta` table; no new table.
-- `ops health` warns for 7 days. Test both sides.
-
-## Session 3: `/record` must not leave the recorder off
-- `recorder record` calls `ops unload`, which disables the unit; only a clean exit enables it again.
-- Add a stop-only option to `ops unload` that keeps the service enabled, on systemd and launchd; `recorder record` uses it.
-- If the process is killed without a reboot, the bot's `/record` waiter runs `ops load recorder`.
-- Uncovered: a killed terminal run, or a `/record` killed after a bot restart, stays down until reboot. Plain `ops unload recorder` still disables.
-- Tests: normal exit, kill, deliberate unload.
-
-## Session 4: failed TikTok scans count as complete
-- Behaviour and seams: `AGENTS.md`, Durable behavior notes (`last_incomplete`, `open_walk`).
-- Test: `archiver._selftest_incomplete_walk`.
-
-## Session 5: TikTok photo pass times out
-- Behaviour and seams: `AGENTS.md`, Durable behavior notes. Test: `archiver._selftest_incomplete_walk`.
+## Session 6: walk gaps (findings in `AGENTS.md`)
+- F49, proposed: only non-permanent failures count toward the yt-dlp cap and the gallery-dl consecutive-failure break.
+- F50, proposed: a clean gallery-dl run with no archive entry for the post is a retryable failure.
+- F51, proposed: count a resume walk only when extraction ran; an `AuthError` attempt restores the prior count.
+- `reset user` leaves the `open_walk` marker behind; clear it there too.
+- From F44, untested: a second split can succeed and repeat work; confirm by test that dedup suppresses the copies.
+- Tests: 10 permanent videos then a good one; format-less video post; partial walk, then auth failures, then resume.
 
 ## Re-run full history (owner approved, 2026-12-21)
 - Users: `$CONFIG/archiver-suite/f47-rearm-users.txt`: failed walks (F47) plus users with photo posts never fetched (F48).
