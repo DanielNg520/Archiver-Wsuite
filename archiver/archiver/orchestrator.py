@@ -260,6 +260,7 @@ class Archiver:
         if shared_tail:
             self._maybe_sort_unsorted()
         platforms = build_platforms(self.config)
+        all_platforms = platforms
         # Full platform-name set (before any --platform filter) so the orphaned
         # ingest pass knows which top-level dirs are platforms vs chat_id folders.
         known_platform_names = {p.name for p in platforms}
@@ -272,7 +273,7 @@ class Archiver:
         # Validate per-(platform, user) env overrides BEFORE we start
         # work — typos in DELETE_AFTER_UPLOAD_* or TELEGRAM_CHAT_ID_*
         # otherwise silently fall through and the user wonders why.
-        self._log_overrides(platforms)
+        self._log_overrides(platforms, all_platforms)
 
         run_time = datetime.now(timezone.utc)
         results: dict[str, dict] = {}
@@ -1018,9 +1019,10 @@ class Archiver:
                     except Exception:
                         pass
 
-    def _log_overrides(self, platforms: list[Platform]) -> None:
-        """Validate + log delete-policy and dedup-policy at startup."""
-        known_users = {p.name: p.users for p in platforms}
+    def _log_overrides(self, platforms: list[Platform],
+                       all_platforms: list[Platform]) -> None:
+        """Validate policies against all_platforms; log resolution for platforms."""
+        known_users = {p.name: p.users for p in all_platforms}
 
         # Typo validation first — these go to WARN unconditionally.
         for w in _validate_policies(self.config.policy_store, known_users):

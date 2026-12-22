@@ -100,6 +100,7 @@ Single agent doc for this repo. Read first. Traps: `CLAUDE.md`. Architecture: `R
 ## Decisions
 
 - Single silent videos stay Telegram GIFs; only album items get `nosound_video=True` (owner, 2026-12-11).
+- `unsorted/` `HMd2fxGWMAAJ_S6.jpg` and `photo_6199662636559962635_y.jpg` stay as-is; their sort warnings are expected (owner, 2026-12-11).
 - Duet cut plan: a trailing post-jump scrap stays its own part, even with fewer streams (owner, 2026-12-21).
 - Duet cut plan: duet/solo groups shorter than ~30s merge into a neighbour (owner, 2026-12-21).
 - Duet/solo is decided per part by solid top/bottom bars outside the stream (cropdetect), not encoded width (owner, 2026-12-21).

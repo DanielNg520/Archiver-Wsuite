@@ -10,6 +10,7 @@ Archiver built with a SimpleNamespace config — no worker machinery, no CLI.
 """
 import sys
 import asyncio
+import logging
 import tempfile
 import types
 from datetime import datetime, timezone
@@ -22,6 +23,7 @@ sys.path.insert(0, str(_repo / "archiver"))
 from core import ItemStore, PolicyStore, ProtectionPolicy   # noqa: E402
 import core.quarantine as q                                  # noqa: E402
 from archiver.orchestrator import Archiver                   # noqa: E402
+import archiver.orchestrator as orch                         # noqa: E402
 from archiver.platforms import AuthError, AccountGoneError   # noqa: E402
 
 OK = "✓"
@@ -648,6 +650,47 @@ def main() -> int:
               "skipped mid-walk users get no result entry")
     finally:
         db_g.close()
+
+    # Lane runs filter platforms AFTER validation; overrides for users on
+    # other platforms must still validate against the full roster.
+    tmp = Path(tempfile.mkdtemp())
+    config, archiver, db, store = _tmp_archiver(tmp)
+    store.set("priority", True, platform="x", username="xu")
+    store.set("priority", True, platform="x", username="typo_user")
+    config.reconcile_after_run = False
+
+    orig_build = orch.build_platforms
+    warnings: list[str] = []
+
+    class _Capture(logging.Handler):
+        def emit(self, record: logging.LogRecord) -> None:
+            if record.levelno == logging.WARNING:
+                warnings.append(record.getMessage())
+
+    async def _noop_run_platforms(platforms, user_filter, run_time, results,
+                                  on_user=None, on_platform_done=None,
+                                  on_quiet=None):
+        return None
+
+    handler = _Capture()
+    logger = logging.getLogger("archiver.orchestrator")
+    logger.addHandler(handler)
+    orch.build_platforms = lambda _config: [
+        FakePlatform("instagram", ("igu",), []),
+        FakePlatform("x", ("xu",), []),
+    ]
+    archiver._run_platforms = _noop_run_platforms
+    archiver._report_banned = lambda: None
+    try:
+        _run(archiver.run(platform_filter="instagram", shared_tail=False))
+    finally:
+        orch.build_platforms = orig_build
+        logger.removeHandler(handler)
+        db.close()
+    check(not any('[platform.x.user."xu"]' in w for w in warnings),
+          "lane run does not warn on another platform's valid override")
+    check(sum(1 for w in warnings if '[platform.x.user."typo_user"]' in w) == 1,
+          "lane run warns once on a typo override for another platform")
 
     print(f"\nALL PASS ({_checks} checks)")
     return 0
