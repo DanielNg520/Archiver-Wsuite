@@ -147,11 +147,10 @@ Single agent doc for this repo. Read first. Traps: `CLAUDE.md`. Architecture: `R
 - Remove X `Longdesaint` too, files included, exact name only; approved, not yet done (owner, 2026-12-22).
 - Albums get one caption, on the first item, listing duet parts, e.g. `@user · tiktok · live · duet: parts 5, 9` (owner, 2026-12-22).
 - Repair and resend all stuttering split recordings; the trial part (msg 42343) plays right on the owner's phone (owner, 2026-12-22).
+- Delete the 57 stuttering messages and trial msg 42343 once their repaired albums are confirmed on Telegram (owner, 2026-12-22).
 - F54 and the X removal are done one by one, each in its own session (owner, 2026-12-22).
 - Deploying a fix does not wait for a live to end; restart the recorder mid-recording (owner, 2026-12-22).
-- Idea: do not separate solo and duet; cut at 15 min, waiting for a running duet to end (owner, 2026-12-22).
-- Not adopted: it makes stretched parts more common unless parts are re-encoded onto one canvas.
-- Ask owner: fewer parts with re-encoding, or keep the present cuts?
+- Keep the current cuts: solo and duet stay in separate parts, no re-encoding onto one canvas (owner, 2026-12-22).
 - Single silent videos stay Telegram GIFs; only album items get `nosound_video=True` (owner, 2026-12-11).
 - `unsorted/` `HMd2fxGWMAAJ_S6.jpg` and `photo_6199662636559962635_y.jpg` stay as-is; their sort warnings are expected (owner, 2026-12-11).
 - Duet cut plan: a trailing post-jump scrap stays its own part, even with fewer streams (owner, 2026-12-21).
@@ -228,6 +227,7 @@ Single agent doc for this repo. Read first. Traps: `CLAUDE.md`. Architecture: `R
   - From a neutral cwd (repo root imports the wrong `core`): `ItemStore.reset_user`.
   - Trash `~/.archive/x/Longdesaint` and `gallery_dl/x/Longdesaint_archive.sqlite3`; clear meta `x_deepwalk:Longdesaint`.
   - Last: `PolicyStore.unmark_deleting`.
+- S5, small: `_plan_cuts` must not place a periodic cut inside a merged short group (Seam above); move the cut to the group's edge.
 
 ### [Recording-loss-plan.md](Recording-loss-plan.md) - Active, separate plan
 - Left: owner Wi-Fi, history re-run (after S4), cleanup. Delete the file when all are done (owner, 2026-12-21).
