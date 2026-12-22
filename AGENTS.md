@@ -6,10 +6,17 @@ Single agent doc for this repo. Read first. Traps: `CLAUDE.md`. Architecture: `R
 - F52 [high · 1 · 2026-12-22→2026-12-22] autosplitter `split_video`: duet parts list the solo decoder config first; players reading only that one show black or garbage (verified by simulation).
   - Fix, tried on 3 real parts: pass each part through MPEG-TS and back to MP4 (`-c copy`); one config, all packets kept, 0 decode errors.
   - Parts mixing solo and duet then rely on in-band configs; Telegram playback of those is unverified.
+  - A file `prepare` does not split never reaches `split_video`, so a mixed-size one keeps two configs (source read).
 - F53 [medium · 1 · 2026-12-22→2026-12-22] `drain.album_item_captions`: labels on every item make Telegram hide the album caption (verified on msgs 42313-42322).
-  - Ask owner: one caption on the first item that lists the duet parts, instead of a label per part?
+  - Seam: albums split at 10 items, and reconnect segments restart `_part000`; number parts across the whole `group_key`.
+  - Seam: a one-item batch uses `caption_for`; pending rows already carry ` · duet` / ` · solo`; the header inherits item 1's label.
 - F54 [medium · 1 · 2026-12-22→2026-12-22] Split recordings sent between 2026-12-21 10:02 and the 2026-12-22 09:00 splitter fix stutter: display times lost (verified on `_fakeoppa_1797950644`).
-  - Ask owner: repair and resend? Originals are gone; rebuilding times from the H.264 frame order is untested.
+  - Originals are gone; rebuilding display times from H.264 frame order is untested.
+- F55 [medium · 1 · 2026-12-22→2026-12-22] TikTok walk: archived posts skip `match_filter`, so 10 dead posts and nothing new reads as an IP block (verified by source).
+  - Every walk stays incomplete until a new post; 30 dead posts stop it before older ones. Live occurrence unverified.
+  - Fix: at either limit, probe one archived post (as `XPlatform._session_probe` does); success means not blocked. Do before the history re-run.
+- F56 [low · 1 · 2026-12-22→2026-12-22] `reconcile_recordings` registers recorder split parts itself, without duet labels (verified by source).
+  - Fix with F53: one labelling path shared with `register_media`.
 - F39 [medium · 2 · 2026-12-04→2026-12-04] `recorder record` (bot `/record`): hung hours after `InstanceLock`, before `tiktok.lock`; cause unknown (verified). Next time: `kill -USR1 <pid>`, read `~/.local/log/record/<handle>.log`.
 
 ## Commands
@@ -120,7 +127,7 @@ Single agent doc for this repo. Read first. Traps: `CLAUDE.md`. Architecture: `R
 - Groups under `_MIN_GROUP_S` (30s) merge into a neighbour, never across a jump; a lone keyframe after a jump at file end stays its own part.
 - CLI splitter fallback ignores the cut plan and logs a warning; live splits import AutoSplitter in-process.
 - A single-keyframe size run counts as a switch blip and merges; a genuine one-keyframe duet is indistinguishable.
-- Recorder splits: `register_media(mark_duets=True)` appends `media_prep.duet_labels` to part captions; drain `album_item_captions` sends them per album item.
+- Recorder splits: `register_media(mark_duets=True)` appends `media_prep.duet_labels` to part captions; code still sends them per album item (F53).
 - Trap: the segment muxer measures cut times from the file's first timestamp, not raw pts, hence midpoint cuts; gaps under two keyframe intervals tolerate little offset (unverified).
 - Trap: a plan of `[]` clears `duration_split`, so a file barely over `split_seconds` with one size group passes whole.
 - Seam: an old splitter without `cut_times` raises TypeError; `_split_in_process` treats it as a split failure and records backoff.
@@ -131,16 +138,20 @@ Single agent doc for this repo. Read first. Traps: `CLAUDE.md`. Architecture: `R
 
 ## Decisions
 
-- TikTok `longdesaint88890703` removed from the suite, files included (owner, 2026-12-22). Ask owner: remove X `Longdesaint` too?
+- TikTok `longdesaint88890703` removed from the suite, files included (owner, 2026-12-22).
+- Remove X `Longdesaint` too, files included, exact name only; approved, not yet done (owner, 2026-12-22).
+- Albums get one caption, on the first item, listing duet parts, e.g. `@user · tiktok · live · duet: parts 5, 9` (owner, 2026-12-22).
+- Repair and resend the stuttering split recordings: one part as trial, the rest only if it works (owner, 2026-12-22).
+- F52, F53, F54 and the X removal are done one by one, each in its own session (owner, 2026-12-22).
 - Single silent videos stay Telegram GIFs; only album items get `nosound_video=True` (owner, 2026-12-11).
 - `unsorted/` `HMd2fxGWMAAJ_S6.jpg` and `photo_6199662636559962635_y.jpg` stay as-is; their sort warnings are expected (owner, 2026-12-11).
 - Duet cut plan: a trailing post-jump scrap stays its own part, even with fewer streams (owner, 2026-12-21).
 - Duet cut plan: duet/solo groups shorter than ~30s merge into a neighbour (owner, 2026-12-21).
 - Duet/solo is decided per part by solid top/bottom bars outside the stream (cropdetect), not encoded width (owner, 2026-12-21).
-- Markers go on every part of a live containing a duet part; all-solo lives stay unmarked (owner, 2026-12-21).
+- Only a live containing a duet part is marked, in the album caption; all-solo lives stay unmarked (owner, 2026-12-21).
 - Measured: ptr.k04 duet parts are 720x1280 with picture 720x652 at y=314; solo 640x1280 has no bars.
-- Duet/solo marker is plain caption text ` · duet` / ` · solo`, no hashtag (owner, 2026-12-21).
-- A part with no verdict (all-black samples, probe failure, 300s `_LABEL_BUDGET_S` spent) gets no label; other parts keep theirs (owner, 2026-12-21).
+- The duet marker is plain caption text, no hashtag (owner, 2026-12-21).
+- A part with no verdict (all-black samples, probe failure, 300s `_LABEL_BUDGET_S` spent) is not listed as duet (owner, 2026-12-21).
 - No `fast_upload` sender pool: setup is about 1.4s per file over 10 MiB, about 29 min/month, not worth it (owner, 2026-12-11).
 
 - Recorder falls back to `~/.recorder/<user>/` when StoragEDGE is absent (owner, 2026-10-09).
@@ -195,11 +206,27 @@ Single agent doc for this repo. Read first. Traps: `CLAUDE.md`. Architecture: `R
 
 ## Carryover
 
-### [Recording-loss-plan.md](Recording-loss-plan.md) - Active; start here
-- Next: the first unticked session in its Progress list; one session each. Delete the file when all are done (owner, 2026-12-21).
+### Next: queue, one session each, in order (start here)
+- Code changes go through TriAPI dispatch; autosplitter is the sibling repo `../autosplitter`, imported in-process.
+- First: archiver (pid 1761739, started 2026-12-21 21:30) still runs without commit d904e19 (F49-F51).
+- Check `systemctl --user show com.duy.archiver -p ActiveEnterTimestamp`; if before 2026-12-22 08:28 PST, restart when `ops health` shows no lane scanning.
+- Recorder (started 2026-12-22 08:49) predates the 09:00 splitter fix; no split logged since. Restart it too when nothing records.
+- S1, F52: in `split_video`, round-trip each MP4 part through MPEG-TS. Commands that worked:
+  - `ffmpeg -i part.mp4 -map 0 -c copy -muxdelay 0 -muxpreload 0 -f mpegts part.ts`
+  - `ffmpeg -i part.ts -map 0 -c copy -bsf:a aac_adtstoasc -movflags +faststart -use_editlist 0 out.mp4`
+  - Tests needed: frame reordering, packet counts, one decoder config, a part mixing sizes.
+- S2, F53 (with F56): `drain.album_item_captions` in `dispatcher/dispatcher/drain.py` and the consumers of `core.media_prep.duet_labels`.
+- S3, F54: repair trial on one part of msgs 42313-42322 (`_fakeoppa_1797950644`, parts 000-009). After S1: repaired duet parts need it.
+- S4, remove X `Longdesaint`; first check none of its rows is `sending`:
+  - `archiver delete --platform x --user Longdesaint`.
+  - From a neutral cwd (repo root imports the wrong `core`): `ItemStore.reset_user`.
+  - Trash `~/.archive/x/Longdesaint` and `gallery_dl/x/Longdesaint_archive.sqlite3`; clear meta `x_deepwalk:Longdesaint`.
+  - Last: `PolicyStore.unmark_deleting`.
+
+### [Recording-loss-plan.md](Recording-loss-plan.md) - Active, separate plan
+- Left: owner Wi-Fi, history re-run (fix F55 first), cleanup. Delete the file when all are done (owner, 2026-12-21).
 
 ### Duet/solo markers
-- Next: F52, then F53 and F54 once the owner answers.
 - Real sample parts: msgs 42266 (solo), 42267/42271 (duet) of ptr.k04; re-download to re-test `duet_labels`.
 
 - **Watch:** fast-album `media rejected by destination (album` should drop near zero (was 19/21 for albums with silent videos); residual rejections still retry natively.
@@ -212,7 +239,7 @@ Single agent doc for this repo. Read first. Traps: `CLAUDE.md`. Architecture: `R
 - **Seam:** In `single` mode with `ARCHIVER_MAX_CONCURRENT_PLATFORMS>0`, quiet sleep holds the platform semaphore (default 0 and `lanes` unaffected).
 - **Seam:** `maybe_refresh_instagram_cookies` runs each Instagram lane tick (hourly), rolling `should_refresh_cookies` more often in the 12-48h window (skipped in hybrid mode, live default).
 
-Last audit: 2026-12-22 wrap-up (audited through `c7f9fc5`; 3 new findings).
+Last audit: 2026-12-22 wrap-up (audited through `56078dc`; 2 new findings).
 
 - Telethon-internal auto-reconnect re-sends the pending ping, so only the manual `_force_reconnect` path needed the `_ping` reset (source read, Telethon 1.45).
 - 2026-11-28 07:01 failure, reconnect, successful retry is the healthy order.
