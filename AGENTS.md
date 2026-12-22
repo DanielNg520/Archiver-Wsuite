@@ -141,10 +141,8 @@ Single agent doc for this repo. Read first. Traps: `CLAUDE.md`. Architecture: `R
 
 ## Decisions
 
-- TikTok `longdesaint88890703` removed from the suite, files included (owner, 2026-12-22).
-- Remove X `Longdesaint` too, files included, exact name only; approved, not yet done (owner, 2026-12-22).
+- TikTok `longdesaint88890703` and X `Longdesaint` stay out of the suite, files included (owner, 2026-12-22).
 - Albums get one caption, on the first item, listing duet parts, e.g. `@user · tiktok · live · duet: parts 5, 9` (owner, 2026-12-22).
-- The X removal gets its own session (owner, 2026-12-22).
 - Deploying a fix does not wait for a live to end; restart the recorder mid-recording (owner, 2026-12-22).
 - Keep the current cuts: solo and duet stay in separate parts, no re-encoding onto one canvas (owner, 2026-12-22).
 - Single silent videos stay Telegram GIFs; only album items get `nosound_video=True` (owner, 2026-12-11).
@@ -212,20 +210,15 @@ Single agent doc for this repo. Read first. Traps: `CLAUDE.md`. Architecture: `R
 
 ### Next: queue, one session each, in order (start here)
 - Code changes go through TriAPI dispatch; autosplitter is the sibling repo `../autosplitter`, imported in-process.
-- Next step: S4.
+- Next step: S5.
   - Recorder restart gate: no ffmpeg/ffprobe child of the recorder other than yt-dlp's (post-capture convert or split); a live capture may be cut, the startup sweep queues it.
   - Dispatcher restart gate: no row `sending`. Each restart command must be conditional on its check.
   - Archiver: the X lane rarely rests; an all-lanes-resting gate did not fire in about 100 minutes. A restart cuts downloads in progress.
   - Trap: parts cut by the old splitter can end in a phantom ~15s audio duration; `run_split` then falls back to the direct route and keeps several configurations.
-- S4 (before the history re-run), remove X `Longdesaint`; first check none of its rows is `sending`:
-  - `archiver delete --platform x --user Longdesaint`.
-  - From a neutral cwd (repo root imports the wrong `core`): `ItemStore.reset_user`.
-  - Trash `~/.archive/x/Longdesaint` and `gallery_dl/x/Longdesaint_archive.sqlite3`; clear meta `x_deepwalk:Longdesaint`.
-  - Last: `PolicyStore.unmark_deleting`.
 - S5, small: `_plan_cuts` must not place a periodic cut inside a merged short group (Seam above); move the cut to the group's edge.
 
 ### [Recording-loss-plan.md](Recording-loss-plan.md) - Active, separate plan
-- Left: owner Wi-Fi, history re-run (after S4), cleanup. Delete the file when all are done (owner, 2026-12-21).
+- Left: owner Wi-Fi, history re-run, cleanup. Delete the file when all are done (owner, 2026-12-21).
 
 ### Duet/solo markers
 - Real sample parts: msgs 42349 (solo), 42350/42354 (duet) of ptr.k04; re-download to re-test `duet_labels`.
