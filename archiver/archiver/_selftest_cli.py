@@ -316,12 +316,14 @@ def scenario_cmd_run() -> None:
         try:
             db.mark_full_history_done("x", "alice")
             db.mark_full_history_done("x", "bob")
+            db.meta_set("open_walk:x:alice", "1700000000:5")
             results_preset.append({"x/alice": {"status": "ok"}})
             args = types.SimpleNamespace(platform="x", user=None, full_history=True)
             rc = cli.cmd_run(args, config, db)
             check(rc == 0, "cmd_run: full-history with platform returns 0")
             check(db.needs_full_history("x", "alice"), "cmd_run: alice full-history re-armed")
             check(db.needs_full_history("x", "bob"), "cmd_run: bob full-history re-armed")
+            check(db.meta_get("open_walk:x:alice") == "", "cmd_run: alice open_walk cleared")
         finally:
             cli.build_platforms = orig_build
 
@@ -335,11 +337,11 @@ def scenario_cmd_run() -> None:
         check(run_kwargs[-1]["platform_filter"] == "x", "cmd_run: platform_filter passed to run")
         check(calls[-1].ingest_lock is sentinel, "cmd_run: ingest_lock attached to Archiver")
 
-        # 4. partial result → 1
+        # 4. partial result → 0
         results_preset.append({"a": {"status": "partial"}})
         args = types.SimpleNamespace(platform=None, user=None, full_history=False)
         rc = cli.cmd_run(args, config, db)
-        check(rc == 1, "cmd_run: partial result returns 1")
+        check(rc == 0, "cmd_run: partial result returns 0")
 
         # 5. error result → 1
         results_preset.append({"a": {"status": "error", "reason": "boom"}})

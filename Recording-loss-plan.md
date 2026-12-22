@@ -7,8 +7,10 @@ Code is written through TriAPI; Claude plans, checks and applies. TriAPI cost pe
 - [x] Session 1: archiver deletes recorder parts (F44)
 - [x] Session 2: lost recordings visible in health (F45)
 - [x] Session 3: `/record` leaves recorder off (F46)
-- [ ] Session 4: failed TikTok scans count as complete (F47)
+- [x] Session 4: failed TikTok scans count as complete (F47)
+- [ ] Session 5: TikTok photo pass times out (F48)
 - [ ] Owner: Wi-Fi
+- [ ] After Wi-Fi: re-run full history for 43 users
 - [ ] Cleanup
 
 ## Session 1: archiver deletes the recorder's finished parts
@@ -35,12 +37,19 @@ Code is written through TriAPI; Claude plans, checks and applies. TriAPI cost pe
 - Tests: normal exit, kill, deliberate unload.
 
 ## Session 4: failed TikTok scans count as complete
-- `TikTokPlatform.download` swallows yt-dlp errors, then the orchestrator calls `set_last_run` and `mark_full_history_done`.
-- Effect: a new user's older videos may never be fetched.
-- Report the scan as incomplete: keep new files, leave the full-history flag and last-run time unchanged.
-- Check X and Instagram for the same pattern.
-- A permanently failing user must not block or monopolise the lane; test that.
-- List users who may be affected. Ask owner: re-run their full history?
+- Behaviour and seams: `AGENTS.md`, Durable behavior notes (`last_incomplete`, `open_walk`).
+- Test: `archiver._selftest_incomplete_walk`.
+
+## Session 5: TikTok photo pass times out
+- `_download_photo_posts` runs gallery-dl over every post from the newest, with no cutoff, under a 600s limit and 15s per request.
+- First confirm the cause: do photo posts older than the first 10 minutes ever arrive? Then design the fix.
+- Reuse to consider: the yt-dlp pass already lists every post, photo posts included.
+
+## After Wi-Fi: re-run full history (owner approved, 2026-12-21)
+- Users: `$CONFIG/archiver-suite/f47-rearm-users.txt` (43 TikTok users with a failed walk, 2026-12-14 to 2026-12-21).
+- Only once the Wi-Fi check below passes. Skip names no longer on the roster.
+- For each: `ItemStore.rearm_full_history("tiktok", user)` and `platforms.close_walk`; the loop then walks them. Delete the list afterwards.
+- Expect a batch of old posts to be sent.
 
 ## Owner: Wi-Fi
 - Reboot the AT&T gateway. If drops return, turn off band steering or use Ethernet.

@@ -235,8 +235,8 @@ re-downloading anything already fetched — the `date-min` we pass is a no-op fo
 the Twitter/Instagram extractors (they never read it). To stop the *walk* as
 well as the *download*, X runs `/media` (`replies: true`, user's reply media)
 every pass with `skip=abort:N` (`X_ABORT_AFTER`, default 20): `N` consecutive
-archived files abort `/media` near the frontier. It only engages when a
-`date_floor` exists, so a first run / `--full-history` still walks fully.
+archived files abort `/media` near the frontier. A first run / `--full-history`
+and the 3 walks after a failed one skip that early stop and walk fully.
 `skip=abort:N` does not bound `/with_replies` (text replies and `post-filter`
 author-filtered parent tweets write no files/sidecars; `image-filter` drops
 reaction GIFs), so `/with_replies` runs first run, then every random 30-45

@@ -3,7 +3,7 @@
 Single agent doc for this repo. Read first. Traps: `CLAUDE.md`. Architecture: `README.md`. Code map: `DESIGN.md`.
 
 ## Findings
-- F47 [medium · 1 · 2026-12-21→2026-12-21] `archiver/archiver/platforms.py`: failed TikTok walks close the full-history gate (verified by source).
+- F48 [medium · 92 · 2026-12-14→2026-12-21] TikTok photo pass (`_download_photo_posts`): 92 of 125 runs hit the 10-minute limit (verified); older photos probably never fetched (suspected).
 - F39 [medium · 2 · 2026-12-04→2026-12-04] `recorder record` (bot `/record`): hung hours after `InstanceLock`, before `tiktok.lock`; cause unknown (verified). Next time: `kill -USR1 <pid>`, read `~/.local/log/record/<handle>.log`.
 
 ## Commands
@@ -52,6 +52,14 @@ Single agent doc for this repo. Read first. Traps: `CLAUDE.md`. Architecture: `R
 - X session guard: at 5 adjacent not-found, `XPlatform._session_probe` looks up `/info` of the last resolved profile; alive needs a user `id`, then the streak resets.
 - A run's first not-found also probes once, so early strikes are not deferred; the target persists across runs in meta `x_last_resolved`.
 - `x_last_resolved` is written only when a pass registered new files (proof the profile resolved; a 429 pass is not).
+- `download()` sets `Platform.last_incomplete`; an incomplete walk returns `partial`, keeps the full-history gate open and still advances `last_run`, which is scan order (owner, 2026-12-21).
+- Meta `open_walk:<platform>:<user>` (`<cutoff>:<count>`) is written before each walk and cleared on completion; `_compute_date_min` never passes the held cutoff.
+- `partial` counts as success for the loop exit code and the Instagram daily cycle; the daily report lists the user as failed.
+- TikTok walks skip bad videos and stop after 10 failures; permanently unavailable videos never make a walk incomplete (`_classify_ytdlp_errors`).
+- A held TikTok recorder lock skips the download and advances no checkpoint.
+- Seam: after 3 open X walks the early stop returns, so a gap can remain; `run --full-history` resets the count.
+- Seam: Instagram hybrid silently skips an image whose download returns HTTP 400 or higher; the post stays unarchived for the next walk.
+- Trap: gallery-dl `job.run()` swallows most errors and returns a nonzero status; always check it.
 - Trap: gallery-dl `/info` on a suspended account returns no error and a bare `{category, subcategory}` dict; never treat any data as alive.
 - Each walk and stories scan reloads `config.toml` and skips a user banned, deleting, or (built-in platforms) absent from `users` (`Archiver._left_roster`); no result is recorded.
 - The main walk rechecks `_left_roster` after any quiet or pacing sleep; tests on built-in platform names must seed users into the `PolicyStore`.

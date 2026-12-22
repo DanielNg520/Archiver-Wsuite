@@ -957,7 +957,7 @@ class Archiver:
                         )
                         if (
                             ig_daily_today is not None
-                            and results[key].get("status") in ("ok", "banned")
+                            and results[key].get("status") in ("ok", "banned", "partial")
                         ):
                             raw_now = db.meta_get(IG_DAILY_CYCLE_META_KEY)
                             next_cycle = mark_user_done(
@@ -977,7 +977,7 @@ class Archiver:
                         )
                     status = results[key].get("status")
                     skip_gap[0] = status == "banned" or (
-                        status == "ok"
+                        status in ("ok", "partial")
                         and getattr(platform, "last_not_found", False)
                     )
 
@@ -1226,6 +1226,8 @@ class Archiver:
                      report.inserted, platform.name, extra={"ev": "ingest"})
 
         # 4b. Download
+        download_ran = False
+        incomplete_reason = ""
         if platform.name == "tiktok" and tiktok_lock_held():
             log.debug("[tiktok] @%s lockfile present (recorder active) — "
                       "skipping download; pending uploads still processed",
@@ -1235,6 +1237,8 @@ class Archiver:
             dl = await self._download_with_recovery(platform, username, db)
             if dl.get("_error"):
                 return dl["_error"]
+            download_ran = True
+            incomplete_reason = getattr(platform, "last_incomplete", "") or ""
             new_count = dl["count"]
             if new_count:
                 log.info("@%s downloaded %d new [%s]", username, new_count,
@@ -1244,22 +1248,26 @@ class Archiver:
         # inserted pending rows into the shared items table, which the
         # dispatcher drains on its own schedule.
 
-        # 4d. Advance checkpoints. The download reached here without an
-        # early-return error, so it completed. date_floor reads
-        # MAX(upload_date WHERE status='sent') straight from the shared
-        # table — it only moves past posts the dispatcher has actually
-        # confirmed delivered, so a crash or a slow queue never loses
-        # ground, even though sending is asynchronous.
-        db.set_last_run(platform.name, username, run_time)
-        new_floor = db.max_sent_upload_date(platform.name, username)
-        db.set_date_floor(platform.name, username, new_floor)
-        # The download above ran without an early-return error, so the full
-        # timeline was walked for a new/re-armed user — close the gate so the
-        # next run goes back to fast incremental (date-min) fetching.
-        db.mark_full_history_done(platform.name, username)
-        db.reset_circuit(platform.name)
-        log.debug("✓ checkpoint → last_run=%s floor=%s",
-                  run_time.strftime("%Y-%m-%d %H:%M UTC"), new_floor or "-")
+        # 4d. Advance checkpoints when a download ran; close full-history
+        # and walk state only when the walk completed.
+        if download_ran:
+            db.set_last_run(platform.name, username, run_time)
+            new_floor = db.max_sent_upload_date(platform.name, username)
+            db.set_date_floor(platform.name, username, new_floor)
+            if not incomplete_reason:
+                # Walk completed — close full-history gate and open walk.
+                db.mark_full_history_done(platform.name, username)
+                from .platforms import close_walk
+                close_walk(db, platform.name, username)
+            else:
+                log.warning(
+                    "@%s [%s] download incomplete (%s) — next scan resumes "
+                    "from the same cutoff",
+                    username, platform.name, incomplete_reason,
+                )
+            db.reset_circuit(platform.name)
+            log.debug("✓ checkpoint → last_run=%s floor=%s",
+                      run_time.strftime("%Y-%m-%d %H:%M UTC"), new_floor or "-")
 
         s = db.stats(platform.name, username)
         log.debug("stats: total=%d sent=%d pending=%d failed=%d (%.1f MB)",
@@ -1278,13 +1286,16 @@ class Archiver:
             if dedup_report.confirmed_groups:
                 log.info("  Dedup: %s", dedup_report)
 
-        return {
-            "status":     "ok",
+        result = {
+            "status":     "partial" if incomplete_reason else "ok",
             "downloaded": new_count,
             "pending":    s["pending"],
             "sent":       s["sent"],
             "failed":     s["failed"],
         }
+        if incomplete_reason:
+            result["reason"] = incomplete_reason
+        return result
 
     async def _ensure_platform_healthy(self, platform: Platform) -> bool:
         # Proactive, age-based cookie refresh from the browser BEFORE the file

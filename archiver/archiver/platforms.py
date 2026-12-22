@@ -32,6 +32,7 @@ import contextlib
 import logging
 import os
 import random
+import re
 import sqlite3
 import subprocess
 import sys
@@ -188,6 +189,7 @@ class Platform(abc.ABC):
         self._last_resolved: str | None = None   # last profile that resolved this run
         self._early_probe_done = False   # one probe per run to prove the session
         self.last_not_found = False
+        self.last_incomplete: str = ""
 
     def download_root(self, username: str) -> Path:
         """Returns {output_dir}/{platform}/{username}/, ensures it exists."""
@@ -491,6 +493,7 @@ class XPlatform(Platform):
     # Owner-approved 3-strike retirement (lanes ADR X2).
     _NOTFOUND_STRIKES = 3
     _LAST_RESOLVED_KEY = "x_last_resolved"
+    _MAX_RESUME_WALKS = 3
 
     def __init__(self, config: "Config"):
         super().__init__(config)
@@ -578,11 +581,13 @@ class XPlatform(Platform):
         import gallery_dl.job
         import gallery_dl.exception
 
+        self.last_incomplete = ""
         user_dir = self.download_root(username)
         before   = _snapshot_media_files(user_dir)
         pace     = self.x_cfg.pacing
 
         date_min_ts = _compute_date_min(db, self.name, username, slack_days=1)
+        prior_open = _open_walk(db, self.name, username, date_min_ts)
         if date_min_ts:
             log.info("  Incremental: date-min=%s",
                      _ts_to_date_str(date_min_ts))
@@ -632,24 +637,37 @@ class XPlatform(Platform):
         }
         if date_min_ts:
             extractor_cfg["date-min"] = date_min_ts
-            # Early-stop the newest-first walk once it crosses into the archived
-            # backlog: after `abort_after` consecutive already-archived files
-            # gallery-dl raises StopExtraction (swallowed inside job.run()), so
-            # the /media pass stops near the frontier, while the rare
-            # /with_replies backfill may walk deep. Gated on date_min_ts so a
-            # first run / --full-history (no floor) still walks fully. `date-min`
-            # itself is a no-op for the Twitter extractor — the archive is what
-            # actually makes this incremental.
-            if pace.abort_after > 0:
-                extractor_cfg["skip"] = f"abort:{pace.abort_after}"
+        # Early-stop the newest-first walk once it crosses into the archived
+        # backlog: after `abort_after` consecutive already-archived files
+        # gallery-dl raises StopExtraction (swallowed inside job.run()), so
+        # the /media pass stops near the frontier, while the rare
+        # /with_replies backfill may walk deep. `date-min` itself is a no-op
+        # for the Twitter extractor — the archive is what actually makes this
+        # incremental. Skip abort:N during an initial full-history walk
+        # (date_min_ts is None, prior_open == 0) and up to _MAX_RESUME_WALKS
+        # resume attempts on any walk kind; re-enable abort:N once
+        # prior_open exceeds _MAX_RESUME_WALKS so a persistently failing user
+        # cannot trigger unbounded full walks every cycle.
+        if pace.abort_after > 0 and (
+            prior_open > self._MAX_RESUME_WALKS
+            or (date_min_ts is not None and prior_open == 0)
+        ):
+            extractor_cfg["skip"] = f"abort:{pace.abort_after}"
 
         detector = _ExtractorErrorDetector(
             auth_signals=("AuthRequired", "AuthenticationError", "401", "403"))
+        failure_reason = ""
 
         def _run(url: str) -> bool:
+            nonlocal failure_reason
             try:
                 job = gallery_dl.job.DownloadJob(url)
-                job.run()
+                status = job.run()
+                if status:
+                    log.warning("  gallery-dl returned non-zero status %s for %s", status, url)
+                    if not failure_reason:
+                        failure_reason = f"gallery-dl exited with status {status}"[:160]
+                    return False
                 return True
             except gallery_dl.exception.AuthenticationError as e:
                 detector.auth_failed = True
@@ -663,6 +681,8 @@ class XPlatform(Platform):
                     detector.gone_reason = str(e).strip()[:200] or "profile not found"
                 else:
                     detector.note(str(e))
+                    if not failure_reason:
+                        failure_reason = (str(e).strip() or type(e).__name__)[:160]
                 log.error("  gallery-dl error for %s: %s", url, e)
                 return False
 
@@ -690,14 +710,15 @@ class XPlatform(Platform):
             with _sniff_extractor_logs(detector, "twitter"):
                 # Pass 1: the media timeline (incl. the user's own replies).
                 log.info("  gallery-dl → @%s (media)", username)
-                _run(f"https://x.com/{username}/media")
+                media_ok = _run(f"https://x.com/{username}/media")
 
                 # Pass 2: rare deep backfill via /with_replies; the shared
                 # archive dedups anything already fetched in pass 1.
+                replies_ok = True
                 if due:
                     log.info("  gallery-dl → @%s (replies)", username)
-                    ok = _run(f"https://x.com/{username}/with_replies")
-                    if ok and days > 0:
+                    replies_ok = _run(f"https://x.com/{username}/with_replies")
+                    if replies_ok and days > 0:
                         next_deepwalk = str(
                             int(now + random.uniform(days, days * 1.5) * 86400)
                         )
@@ -712,6 +733,11 @@ class XPlatform(Platform):
             )
         if detector.account_gone:
             raise AccountGoneError(detector.gone_reason or "account not found")
+
+        if not media_ok or not replies_ok:
+            self.last_incomplete = (failure_reason or "gallery-dl pass failed")[:160]
+        if detector.not_found and not self.last_incomplete:
+            self.last_incomplete = "profile not found"
 
         if next_deepwalk is not None:
             db.meta_set(deepwalk_key, next_deepwalk)
@@ -859,41 +885,47 @@ class TikTokPlatform(Platform):
     def download(self, username: str, db: "ItemStore") -> int:
         import yt_dlp
 
+        self.last_incomplete = ""
         user_dir = self.download_root(username)
         before   = _snapshot_media_files(user_dir)
 
-        date_after = _compute_date_after_str(db, self.name, username)
+        date_min_ts = _compute_date_min(db, self.name, username)
+        _open_walk(db, self.name, username, date_min_ts)
+        date_after = _ts_to_date_str(date_min_ts) if date_min_ts is not None else None
         if date_after:
             log.info("  Incremental: posts on/after %s", date_after)
         else:
             log.info("  First run: fetching all available posts for @%s", username)
 
         ydl_opts = self._build_ydl_opts(user_dir, date_after, username)
+        yt_logger = ydl_opts["logger"]
 
         profile_url = f"https://www.tiktok.com/@{username}"
         log.info("  yt-dlp → @%s", username)
 
-        auth_failed   = False
-        account_gone  = ""
+        def _record_exc(exc: Exception) -> None:
+            msg = str(exc).strip()
+            if msg and not any(msg in existing for existing in yt_logger.errors):
+                yt_logger.errors.append(msg)
+
         try:
             with yt_dlp.YoutubeDL(ydl_opts) as ydl:
                 ret = ydl.download([profile_url])
                 if ret:
                     log.warning("  yt-dlp returned non-zero exit code: %s", ret)
         except yt_dlp.utils.DownloadError as e:
-            msg = str(e).lower()
-            if any(s in msg for s in
-                   ("login", "unauthorized", "403", "401",
-                    "private account", "verify", "captcha")):
-                auth_failed = True
-            else:
-                # Only consider "gone" when it's NOT an auth/private problem —
-                # a private account still exists and may come back.
-                account_gone = _match_account_gone(msg) and str(e).strip()[:200]
+            _record_exc(e)
             log.error("  yt-dlp DownloadError: %s", e)
         except Exception as e:
+            _record_exc(e)
             log.error("  yt-dlp unexpected error: %s", e, exc_info=True)
 
+        auth_failed, account_gone, incomplete_reason = _classify_ytdlp_errors(
+            yt_logger.errors
+        )
+
+        # Photo pass has no date cutoff and always starts from the newest post,
+        # so it never affects `last_incomplete`.
         gone_from_photos = self._download_photo_posts(username, user_dir)
 
         if auth_failed:
@@ -904,6 +936,9 @@ class TikTokPlatform(Platform):
         # only. Agreement makes a false ban very unlikely.
         if account_gone and gone_from_photos:
             raise AccountGoneError(account_gone or gone_from_photos)
+
+        if incomplete_reason:
+            self.last_incomplete = incomplete_reason
 
         return _register_new_files(self.name, username, user_dir, before, db)
 
@@ -933,6 +968,10 @@ class TikTokPlatform(Platform):
             # video formats. gallery-dl owns those entries in the second pass,
             # so do not abort the whole yt-dlp profile walk when one is found.
             "ignore_no_formats_error": True,
+            # Skip individual bad videos without aborting the walk, but stop
+            # early when an outage causes too many total failures in one walk.
+            "ignoreerrors":                 "only_download",
+            "skip_playlist_after_errors":   10,
             # Tell yt-dlp about its archive — same one we seed during reconcile.
             "download_archive":    str(self.archive_path(username)),
             # Pace from TikTok's OWN Pacing block, decoupled from the global
@@ -1031,11 +1070,59 @@ class TikTokPlatform(Platform):
         return ""
 
 
+_PERMANENT_YTDLP_ERRORS = (
+    "video not available, status code",
+    "ip address is blocked from accessing this post",
+    "do not have permission to view this post",
+    "does not have any videos posted",
+)
+_TIKTOK_VIDEO_ERROR_RE = re.compile(r"\[TikTok\] \d+:")
+_DIGITS_RUN_RE = re.compile(r"\d{6,}")
+_TIKTOK_AUTH_SIGNALS = (
+    "login", "unauthorized", "403", "401",
+    "private account", "verify", "captcha",
+)
+
+
+def _classify_ytdlp_errors(errors: list[str]) -> tuple[bool, str, str]:
+    walk_level = [m for m in errors if not _TIKTOK_VIDEO_ERROR_RE.search(m)]
+
+    incomplete_reason = ""
+    for msg in errors:
+        stripped = msg.strip()
+        if not stripped:
+            continue
+        low = stripped.lower()
+        if not any(p in low for p in _PERMANENT_YTDLP_ERRORS):
+            incomplete_reason = stripped[:160]
+            break
+
+    cap_stopped = any("skipping the remaining entries" in m.lower() for m in errors)
+    auth_candidates = errors if cap_stopped else walk_level
+    auth_failed = any(
+        any(sig in _DIGITS_RUN_RE.sub("", m).lower() for sig in _TIKTOK_AUTH_SIGNALS)
+        for m in auth_candidates
+    )
+
+    account_gone_reason = ""
+    if not auth_failed:
+        for m in walk_level:
+            reason = _match_account_gone(m.lower())
+            if reason:
+                account_gone_reason = m.strip()[:200] or reason
+                break
+
+    return auth_failed, account_gone_reason, incomplete_reason
+
+
 class _YtdlpLogger:
     _EXPECTED_PHOTO_MESSAGES = (
         "no video formats found",
         "requested format is not available",
     )
+
+    def __init__(self):
+        self.errors: list[str] = []
 
     @classmethod
     def _is_expected_photo_message(cls, msg: str) -> bool:
@@ -1054,6 +1141,7 @@ class _YtdlpLogger:
         if self._is_expected_photo_message(msg):
             log.debug("yt-dlp: TikTok photo post delegated to gallery-dl: %s", msg)
         else:
+            self.errors.append(msg)
             log.error("yt-dlp: %s", msg)
 
 
@@ -1163,7 +1251,9 @@ class InstagramPlatform(Platform):
     def download(self, username: str, db: "ItemStore") -> int:
         """Heavy pass: the configured posts/reels include, incremental via
         date-min. Time-insensitive, so it runs at the slow IG pacing."""
+        self.last_incomplete = ""
         date_min_ts = _compute_date_min(db, self.name, username, slack_days=1)
+        _open_walk(db, self.name, username, date_min_ts)
         if date_min_ts:
             log.info("  Incremental: date-min=%s", _ts_to_date_str(date_min_ts))
         else:
@@ -1222,6 +1312,8 @@ class InstagramPlatform(Platform):
                 log.warning("  Failed to record IG cookie refresh timestamp: %s", e)
 
         new = _register_new_files(self.name, username, user_dir, before, db)
+        if res.not_found:
+            self.last_incomplete = "profile not found"
         self._record_notfound_outcome(res.not_found, new)
         return new
 
@@ -1302,7 +1394,9 @@ class InstagramPlatform(Platform):
             with _sniff_extractor_logs(detector, "instagram"):
                 try:
                     job = gallery_dl.job.DownloadJob(url)
-                    job.run()
+                    status = job.run()
+                    if status and label == "posts/reels":
+                        self.last_incomplete = f"gallery-dl exited with status {status}"[:160]
                 except gallery_dl.exception.AuthenticationError as e:
                     detector.auth_failed = True
                     log.error("  gallery-dl auth error: %s", e)
@@ -1312,6 +1406,8 @@ class InstagramPlatform(Platform):
                         detector.gone_reason = str(e).strip()[:200] or "profile not found"
                     else:
                         detector.note(str(e))
+                        if label == "posts/reels":
+                            self.last_incomplete = (str(e).strip() or type(e).__name__)[:160]
                     log.error("  gallery-dl error for @%s: %s", username, e)
 
         # Auth/challenge is recoverable → never retire on it.
@@ -1341,6 +1437,50 @@ class InstagramPlatform(Platform):
 
 # ── Checkpoint helpers (shared across platforms) ──────────────────────────────
 
+def _open_walk_key(platform: str, username: str) -> str:
+    return f"open_walk:{platform}:{username}"
+
+
+def _parse_open_walk(raw: str | None) -> tuple[int | None, int] | None:
+    if not raw:
+        return None
+    parts = raw.split(":")
+    if len(parts) != 2:
+        return None
+    try:
+        cutoff = int(parts[0]) if parts[0] != "" else None
+        count = int(parts[1])
+    except ValueError:
+        return None
+    if count < 0:
+        return None
+    return cutoff, count
+
+
+def _open_walk(db: "ItemStore", platform: str, username: str,
+               cutoff: int | None) -> int:
+    """Record an open walk before starting and return its prior open count.
+
+    Written before walking so a crash also leaves it open; holds the cutoff
+    because newest posts are sent first and would otherwise move it past
+    unfetched ones.
+    """
+    key = _open_walk_key(platform, username)
+    entry = _parse_open_walk(db.meta_get(key))
+    prior = entry[1] if entry else 0
+    raw_cutoff = "" if cutoff is None else str(cutoff)
+    db.meta_set(key, f"{raw_cutoff}:{prior + 1}")
+    return prior
+
+
+def close_walk(db: "ItemStore", platform: str, username: str) -> None:
+    """Clear any open walk marker after a walk finishes cleanly."""
+    key = _open_walk_key(platform, username)
+    raw = db.meta_get(key)
+    if raw:
+        db.meta_set(key, "")
+
+
 def _compute_date_min(db: "ItemStore", platform: str, username: str,
                       slack_days: int = 1) -> int | None:
     """
@@ -1353,6 +1493,8 @@ def _compute_date_min(db: "ItemStore", platform: str, username: str,
       2. Fall back to `last_run_utc` if there's no completed upload yet.
       3. Apply slack_days as a safety subtraction (covers timezone slop
          and posts edited late in a day).
+      4. Clamp to any active open walk's stored cutoff so an incomplete
+         walk's older posts are not skipped.
 
     Returns None on first-ever run (no DB knowledge of this user) AND whenever
     the user is flagged as needing a full-history walk — a freshly added user,
@@ -1363,35 +1505,30 @@ def _compute_date_min(db: "ItemStore", platform: str, username: str,
     if db.needs_full_history(platform, username):
         return None
 
+    computed: int | None = None
     floor_str = db.max_sent_upload_date(platform, username)
     if floor_str:
         try:
             dt = _date_str_to_datetime(floor_str)
             cutoff = dt - timedelta(days=slack_days)
-            return int(cutoff.timestamp())
+            computed = int(cutoff.timestamp())
         except ValueError:
             pass  # fall through to last_run
 
-    last_run = db.get_last_run(platform, username)
-    if last_run:
-        cutoff = last_run - timedelta(days=slack_days)
-        ts = (cutoff.replace(tzinfo=timezone.utc).timestamp()
-              if cutoff.tzinfo is None else cutoff.timestamp())
-        return int(ts)
+    if computed is None:
+        last_run = db.get_last_run(platform, username)
+        if last_run:
+            cutoff = last_run - timedelta(days=slack_days)
+            ts = (cutoff.replace(tzinfo=timezone.utc).timestamp()
+                  if cutoff.tzinfo is None else cutoff.timestamp())
+            computed = int(ts)
 
-    return None
+    open_entry = _parse_open_walk(db.meta_get(_open_walk_key(platform, username)))
+    if open_entry is not None and open_entry[0] is not None:
+        open_cutoff = open_entry[0]
+        return open_cutoff if computed is None else min(computed, open_cutoff)
 
-
-def _compute_date_after_str(db: "ItemStore", platform: str, username: str,
-                            slack_days: int = 1) -> str | None:
-    """
-    Same as _compute_date_min but returns YYYYMMDD string for yt-dlp
-    DateRange. Returns None on first-ever run.
-    """
-    ts = _compute_date_min(db, platform, username, slack_days)
-    if ts is None:
-        return None
-    return _ts_to_date_str(ts)
+    return computed
 
 
 def _ts_to_date_str(ts: int) -> str:

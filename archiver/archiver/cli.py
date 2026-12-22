@@ -821,11 +821,13 @@ def cmd_run(args, config: Config, db: ItemStore, *, phase_cb=None,
         platforms = build_platforms(config)
         if args.platform:
             platforms = [p for p in platforms if p.name == args.platform]
+        from .platforms import close_walk
         rearmed = 0
         for platform in platforms:
             users = (user_filter,) if user_filter else platform.users
             for u in users:
                 db.rearm_full_history(platform.name, u)
+                close_walk(db, platform.name, u)
                 rearmed += 1
         log.info("full-history: re-armed %d user(s) — this run walks their "
                  "entire timeline (already-archived posts are skipped).",
@@ -858,7 +860,8 @@ def cmd_run(args, config: Config, db: ItemStore, *, phase_cb=None,
         elif status == "partial":
             line = (
                 f"  ⚠ {key:32s} dl={r.get('downloaded',0):>3} "
-                f"pending={r.get('pending',0):>3} failed={r.get('failed',0)}"
+                f"pending={r.get('pending',0):>3} failed={r.get('failed',0)} "
+                f"— {(r.get('reason') or '')[:40]}"
             )
         elif status == "banned":
             line = f"  ⊘ {key:32s} banned/deleted — retired: {r.get('reason','')[:40]}"
@@ -866,9 +869,9 @@ def cmd_run(args, config: Config, db: ItemStore, *, phase_cb=None,
             line = f"  ✗ {key:32s} {status}: {r.get('reason','')[:40]}"
         log.info(line)
     log.info("═════════════════════════════════════════════════")
-    # "banned" is a handled terminal outcome, not a failure — a retired account
-    # shouldn't count against a loop's consecutive-failure budget.
-    return 0 if all(r.get("status") in ("ok", "banned") for r in results.values()) else 1
+    # "banned" is a handled terminal outcome and "partial" resumes on the next
+    # scan — neither should count against a loop's consecutive-failure budget.
+    return 0 if all(r.get("status") in ("ok", "banned", "partial") for r in results.values()) else 1
 
 
 def cmd_stories(args, config: Config, db: ItemStore, *, phase_cb=None) -> int:
