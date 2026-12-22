@@ -3,11 +3,7 @@
 Single agent doc for this repo. Read first. Traps: `CLAUDE.md`. Architecture: `README.md`. Code map: `DESIGN.md`.
 
 ## Findings
-- F52 [high · 1 · 2026-12-22→2026-12-22] autosplitter `split_video`: duet parts list the solo decoder config first; players reading only that one show black or garbage (verified by simulation).
-  - Fix, tried on 3 real parts: pass each part through MPEG-TS and back to MP4 (`-c copy`); one config, all packets kept, 0 decode errors.
-  - Parts mixing solo and duet then rely on in-band configs; Telegram playback of those is unverified.
-  - A file `prepare` does not split never reaches `split_video`, so a mixed-size one keeps two configs (source read).
-- F53 [medium · 1 · 2026-12-22→2026-12-22] `drain.album_item_captions`: labels on every item make Telegram hide the album caption (verified on msgs 42313-42322).
+- F53 [medium · 2 · 2026-12-22→2026-12-22] `drain.album_item_captions`: labels on every item make Telegram hide the album caption (verified on msgs 42313-42322; again on `ptr.k04_1797958429`).
   - Seam: albums split at 10 items, and reconnect segments restart `_part000`; number parts across the whole `group_key`.
   - Seam: a one-item batch uses `caption_for`; pending rows already carry ` · duet` / ` · solo`; the header inherits item 1's label.
 - F54 [medium · 1 · 2026-12-22→2026-12-22] Split recordings sent between 2026-12-21 10:02 and the 2026-12-22 09:00 splitter fix stutter: display times lost (verified on `_fakeoppa_1797950644`).
@@ -126,10 +122,16 @@ Single agent doc for this repo. Read first. Traps: `CLAUDE.md`. Architecture: `R
 - The plan runs when `split_seconds > 0` or the file is over the ceiling, also on a converted file; without `split_seconds` the step is chunk-sized.
 - Groups under `_MIN_GROUP_S` (30s) merge into a neighbour, never across a jump; a lone keyframe after a jump at file end stays its own part.
 - CLI splitter fallback ignores the cut plan and logs a warning; live splits import AutoSplitter in-process.
+- A recording within the ceiling that needs no cut but changes decoder configuration gets one cut past its end, so AutoSplitter rewrites it as a single `_part000`.
+- That check (`_has_extradata_switch`) runs only in recorder split mode; other videos with several configurations pass through as is.
 - A single-keyframe size run counts as a switch blip and merges; a genuine one-keyframe duet is indistinguishable.
 - Recorder splits: `register_media(mark_duets=True)` appends `media_prep.duet_labels` to part captions; code still sends them per album item (F53).
 - Trap: the segment muxer measures cut times from the file's first timestamp, not raw pts, hence midpoint cuts; gaps under two keyframe intervals tolerate little offset (unverified).
 - Trap: a plan of `[]` clears `duration_split`, so a file barely over `split_seconds` with one size group passes whole.
+- Parts that mix solo and duet carry one header configuration and switch in-band.
+- Ask owner: does trial clip C (bot chat) play smoothly on the phone, and cleanly through its duet to solo switch near 0:20?
+- Trap: ptr.k04 parts from `1797449127` lost their display times (F54 damage); never use them as playback samples.
+- Trap: ffmpeg's concat demuxer does not reproduce several decoder configurations; append FLV bytes past the 13-byte header, both clips written with `-flvflags no_duration_filesize`.
 - Seam: an old splitter without `cut_times` raises TypeError; `_split_in_process` treats it as a split failure and records backoff.
 
 ## Known tech debt
@@ -142,7 +144,7 @@ Single agent doc for this repo. Read first. Traps: `CLAUDE.md`. Architecture: `R
 - Remove X `Longdesaint` too, files included, exact name only; approved, not yet done (owner, 2026-12-22).
 - Albums get one caption, on the first item, listing duet parts, e.g. `@user · tiktok · live · duet: parts 5, 9` (owner, 2026-12-22).
 - Repair and resend the stuttering split recordings: one part as trial, the rest only if it works (owner, 2026-12-22).
-- F52, F53, F54 and the X removal are done one by one, each in its own session (owner, 2026-12-22).
+- F53, F54 and the X removal are done one by one, each in its own session (owner, 2026-12-22).
 - Single silent videos stay Telegram GIFs; only album items get `nosound_video=True` (owner, 2026-12-11).
 - `unsorted/` `HMd2fxGWMAAJ_S6.jpg` and `photo_6199662636559962635_y.jpg` stay as-is; their sort warnings are expected (owner, 2026-12-11).
 - Duet cut plan: a trailing post-jump scrap stays its own part, even with fewer streams (owner, 2026-12-21).
@@ -208,13 +210,10 @@ Single agent doc for this repo. Read first. Traps: `CLAUDE.md`. Architecture: `R
 
 ### Next: queue, one session each, in order (start here)
 - Code changes go through TriAPI dispatch; autosplitter is the sibling repo `../autosplitter`, imported in-process.
-- Recorder (started 2026-12-22 08:49) predates the 09:00 splitter fix; no split logged since. Restart it when nothing records.
-- S1, F52: in `split_video`, round-trip each MP4 part through MPEG-TS. Commands that worked:
-  - `ffmpeg -i part.mp4 -map 0 -c copy -muxdelay 0 -muxpreload 0 -f mpegts part.ts`
-  - `ffmpeg -i part.ts -map 0 -c copy -bsf:a aac_adtstoasc -movflags +faststart -use_editlist 0 out.mp4`
-  - Tests needed: frame reordering, packet counts, one decoder config, a part mixing sizes.
+- Recorder (started 2026-12-22 08:49) and archiver (09:07) predate the one-configuration split fix; restart each when idle.
 - S2, F53 (with F56): `drain.album_item_captions` in `dispatcher/dispatcher/drain.py` and the consumers of `core.media_prep.duet_labels`.
-- S3, F54: repair trial on one part of msgs 42313-42322 (`_fakeoppa_1797950644`, parts 000-009). After S1: repaired duet parts need it.
+- S3, F54: repair trial on one part of msgs 42313-42322 (`_fakeoppa_1797950644`, parts 000-009).
+  - Trap: parts cut by the old splitter can end in a phantom ~15s audio duration; `run_split` then falls back to the direct route and keeps several configurations.
 - S4, remove X `Longdesaint`; first check none of its rows is `sending`:
   - `archiver delete --platform x --user Longdesaint`.
   - From a neutral cwd (repo root imports the wrong `core`): `ItemStore.reset_user`.

@@ -642,6 +642,27 @@ def _keyframes(path: Path) -> list[tuple[float, int, int]] | None:
     return out or None
 
 
+def _has_extradata_switch(path: Path) -> bool:
+    """True if the first video stream has a "New Extradata" packet side data
+    entry; a failed probe counts as False."""
+    data = ffprobe.probe_json(
+        path,
+        show_entries="packet_side_data=side_data_type",
+        select_streams="v:0",
+        timeout=_KEYFRAME_SCAN_TIMEOUT_S,
+    )
+    if not data:
+        return False
+    packets = data.get("packets")
+    if not packets:
+        return False
+    for packet in packets:
+        for entry in packet.get("side_data_list") or ():
+            if entry.get("side_data_type") == "New Extradata":
+                return True
+    return False
+
+
 @dataclass(frozen=True)
 class _SizeGroup:
     start: float
@@ -775,7 +796,9 @@ def _plan_cuts(src: Path, size: int, duration: float,
     """Cut plan for a recording: size/switch groups plus periodic cuts inside
     them. Short groups merge into a neighbour; split_seconds None/<=0 does a
     size-only split. Returns None when the keyframe scan fails (caller keeps
-    the old duration-split decision)."""
+    the old duration-split decision). In recorder split mode, a file within
+    ceiling that needs no cut but changes extradata midway gets one cut past
+    the end so it is rewritten as a single part."""
     keyframes = _keyframes(src)
     if keyframes is None:
         return None
@@ -790,6 +813,12 @@ def _plan_cuts(src: Path, size: int, duration: float,
     if len(groups) > 1:
         log.info("media_prep: %s has %d size group(s) → %d part(s)",
                  src.name, len(groups), len(cuts) + 1)
+    if (split_seconds is not None and split_seconds > 0
+            and not cuts and 0 < size <= ceiling
+            and _has_extradata_switch(src)):
+        end = max(duration, *(k[0] for k in keyframes))
+        log.info("media_prep: %s changes extradata midway → 1 rewritten part", src.name)
+        return [end + 60.0]
     return cuts
 
 

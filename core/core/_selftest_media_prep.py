@@ -1124,6 +1124,95 @@ def test_duet_converted_split(tmp: Path) -> None:
         p.unlink(missing_ok=True)
 
 
+def test_config_change_unsplit(tmp: Path) -> None:
+    print("\n── config change unsplit ──")
+    if media_prep._load_run_split() is None:
+        print("  skip: AutoSplitter unavailable")
+        return
+    a_flv = tmp / "cfg_unsplit_a.flv"
+    b_flv = tmp / "cfg_unsplit_b.flv"
+    joined_flv = tmp / "cfg_unsplit_joined.flv"
+    joined_mp4 = tmp / "cfg_unsplit_joined.mp4"
+    flv_copy = tmp / "cfg_unsplit_flv_only.flv"
+    single_mp4 = tmp / "cfg_unsplit_single.mp4"
+    # Live recordings omit duration/filesize in the FLV header; keeping either clip's makes conversion reject the joined file.
+    _ffmpeg(["-f", "lavfi", "-i", "testsrc=size=240x160:rate=10:duration=4",
+             "-f", "lavfi", "-i", "sine=frequency=440:duration=4",
+             "-c:v", "libx264", "-g", "10", "-pix_fmt", "yuv420p",
+             "-c:a", "aac", "-flvflags", "no_duration_filesize", str(a_flv)])
+    _ffmpeg(["-f", "lavfi", "-i", "testsrc=size=320x160:rate=10:duration=4",
+             "-f", "lavfi", "-i", "sine=frequency=660:duration=4",
+             "-c:v", "libx264", "-g", "10", "-pix_fmt", "yuv420p",
+             "-c:a", "aac", "-output_ts_offset", "4.1",
+             "-flvflags", "no_duration_filesize", str(b_flv)])
+    # Concat demuxer does not preserve multiple avcC entries; append raw FLV tags past the 13-byte header.
+    joined_flv.write_bytes(a_flv.read_bytes() + b_flv.read_bytes()[13:])
+    flv_copy.write_bytes(joined_flv.read_bytes())
+    _ffmpeg(["-i", str(joined_flv), "-c", "copy",
+             "-movflags", "+faststart", str(joined_mp4)])
+    _ffmpeg(["-i", str(a_flv), "-c", "copy",
+             "-movflags", "+faststart", str(single_mp4)])
+
+    check(joined_mp4.read_bytes().count(b"avcC") > 1,
+          "fixture mp4 lists multiple configurations")
+
+    outputs: list[Path] = []
+    try:
+        res_nosplit = media_prep.prepare(joined_mp4)
+        outputs.extend(res_nosplit.outputs)
+        check(res_nosplit.ok, "prepare without split_seconds succeeded")
+        check(not res_nosplit.transformed,
+              "prepare without split_seconds not transformed")
+        check(len(res_nosplit.outputs) == 1
+              and res_nosplit.outputs[0].resolve() == joined_mp4.resolve(),
+              "prepare without split_seconds returned mp4 untouched")
+
+        size = joined_mp4.stat().st_size
+        prev_max = os.environ.get("ARCHIVER_TG_MAX_UPLOAD_BYTES")
+        os.environ["ARCHIVER_TG_MAX_UPLOAD_BYTES"] = str(size - 1)
+        try:
+            cuts = media_prep._plan_cuts(joined_mp4, size, 8.0, 600, size - 1)
+        finally:
+            if prev_max is None:
+                os.environ.pop("ARCHIVER_TG_MAX_UPLOAD_BYTES", None)
+            else:
+                os.environ["ARCHIVER_TG_MAX_UPLOAD_BYTES"] = prev_max
+        check(all(t < 8.5 for t in cuts), "planned cuts stay before end")
+
+        res = media_prep.prepare(joined_mp4, split_seconds=600)
+        outputs.extend(res.outputs)
+        check(res.ok, "config-change mp4 prepare succeeded")
+        check(res.transformed, "config-change mp4 prepare transformed")
+        check(res.individual, "config-change mp4 prepare individual")
+        check(len(res.outputs) == 1, "config-change mp4 produced one output")
+        if res.outputs:
+            check(res.outputs[0].read_bytes().count(b"avcC") == 1,
+                  "config-change mp4 output lists one configuration")
+            widths = {w for _, w, _ in (media_prep._keyframes(res.outputs[0]) or [])}
+            check(widths == {240, 320},
+                  "config-change mp4 output keyframes have widths {240, 320}")
+
+        res_flv = media_prep.prepare(flv_copy, split_seconds=600)
+        outputs.extend(res_flv.outputs)
+        check(res_flv.ok, "config-change flv prepare succeeded")
+        check(res_flv.converted, "config-change flv prepare converted")
+        check(len(res_flv.outputs) == 1, "config-change flv produced one output")
+        if res_flv.outputs:
+            check(res_flv.outputs[0].read_bytes().count(b"avcC") == 1,
+                  "config-change flv output lists one configuration")
+
+        res_single = media_prep.prepare(single_mp4, split_seconds=600)
+        outputs.extend(res_single.outputs)
+        check(res_single.ok, "single-config mp4 prepare succeeded")
+        check(not res_single.transformed, "single-config mp4 not transformed")
+        check(len(res_single.outputs) == 1
+              and res_single.outputs[0].resolve() == single_mp4.resolve(),
+              "single-config mp4 passed through untouched")
+    finally:
+        for p in outputs:
+            p.unlink(missing_ok=True)
+
+
 def test_duet_labels(tmp: Path) -> None:
     print("\n── duet labels ──")
     solo = tmp / "labels_solo.mp4"
@@ -1188,6 +1277,7 @@ def main() -> None:
             test_duet_split(tmp)
             test_duet_size_only_split(tmp)
             test_duet_converted_split(tmp)
+            test_config_change_unsplit(tmp)
             test_duet_labels(tmp)
             test_split_via_cli(tmp)
             test_ingest_folder(tmp)
