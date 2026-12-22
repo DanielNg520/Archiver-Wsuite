@@ -18,7 +18,7 @@ Code is written through TriAPI; Claude plans, checks and applies. TriAPI cost pe
 - Users: `$CONFIG/archiver-suite/f47-rearm-users.txt`: failed walks (F47) plus users with photo posts never fetched (F48).
 - `f48-backup/` beside it holds the old yt-dlp archives and `missing-photo-ids.txt`; check those ids against the photo archives after the run, then delete it.
 - `missing-photo-ids.txt` is the only record of the missing posts; the soundtracks were deleted (owner, 2026-12-22).
-- Only when all fixes are done and the dispatcher queue is drained (owner, 2026-12-21), and the Wi-Fi check below passes.
+- Start when the Wi-Fi check below passes and the queue has no failed or sending rows; groups waiting to fill an album may stay pending (owner, 2026-12-22).
 - After the run also check posts `7574315841924140318`, `7720788749738593569`: live, never saved, absent from `missing-photo-ids.txt`.
 - Skip names no longer on the roster.
 - For each: `ItemStore.rearm_full_history("tiktok", user)` and `platforms.close_walk`; the loop then walks them. Delete the list afterwards.
@@ -27,11 +27,11 @@ Code is written through TriAPI; Claude plans, checks and applies. TriAPI cost pe
 ## Owner: Wi-Fi
 - Owner is away from home (2026-12-21); reboot the AT&T gateway on return. If drops return, turn off band steering or use Ethernet.
 - The gateway steers this machine to 5 GHz, where authentication times out; about 1,500 drops a day since 2026-12-20.
-- Check: `no lease` events in the NetworkManager log return to under 20 a day.
+- Check: under 20 `no lease` events in the last 24 hours: `journalctl -u NetworkManager --since "24 hours ago" | grep -c "no lease"`. Last one seen 2026-12-22 12:14.
 
 ## Every session
 - Before coding: recheck callers. After: relevant selftests plus all seam checks.
-- Restart affected workers only when nothing is recording, then run `ops health`.
+- Restart affected workers by the restart gates in `AGENTS.md` Carryover, then run `ops health`.
 - Tick Progress here, delete the fixed finding from `AGENTS.md`, commit and push.
 - Undo is a git revert plus restart; no database migration.
 
