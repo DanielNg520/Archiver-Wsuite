@@ -9,9 +9,6 @@ Single agent doc for this repo. Read first. Traps: `CLAUDE.md`. Architecture: `R
   - Seam: a recording rewritten as a single `_part000` keeps that token in its caption; only `album_caption_for` strips it.
 - F54 [medium · 1 · 2026-12-22→2026-12-22] Split recordings sent between 2026-12-21 10:02 and the 2026-12-22 09:00 splitter fix stutter: display times lost (verified on `_fakeoppa_1797950644`).
   - Originals are gone; rebuilding display times from H.264 frame order is untested.
-- F55 [medium · 1 · 2026-12-22→2026-12-22] TikTok walk: archived posts skip `match_filter`, so 10 dead posts and nothing new reads as an IP block (verified by source).
-  - Every walk stays incomplete until a new post; 30 dead posts stop it before older ones. Live occurrence unverified.
-  - Fix: at either limit, probe one archived post (as `XPlatform._session_probe` does); success means not blocked. Do before the history re-run.
 - F57 [medium · 1 · 2026-12-22→2026-12-22] `register_media`: split segments are priority-demoted inside a reconnect session album, so unsplit later segments sort first (verified by source).
   - Fix with F53: skip `SPLIT_PART_PRIORITY_DEMOTE` when the caller passes `group_key`; add an ordering test.
 - F56 [low · 1 · 2026-12-22→2026-12-22] `reconcile_recordings` registers recorder split parts itself, without duet labels (verified by source).
@@ -69,8 +66,9 @@ Single agent doc for this repo. Read first. Traps: `CLAUDE.md`. Architecture: `R
 - `partial` counts as success for the loop exit code and the Instagram daily cycle; the daily report lists the user as failed.
 - TikTok walks skip bad videos; `match_filter` stops the walk at 10 retryable errors, or 30 permanent ones with no post extracted between (IP block looks like dead posts).
 - Trap: TikTok "status code N" errors (100001, 100004) hit live posts (looked up 2026-12-22); never treat them as permanent.
-- A TikTok walk with 10 or more permanent errors and no post extracted is incomplete (suspected IP block); the next walk that extracts a post clears it.
-- Seam: an IP block still passes as dead posts under 10 posts, or under 30 after a live one (`10204`; none in the week to 2026-12-22).
+- At 30, or at 10 with no post extracted, `_archived_post_resolves` opens up to 3 of the user's newest archived posts; one resolving means dead posts, not a block.
+- Seam: with no archived post, or the 3 newest dead too, the walk still reads as blocked: it stops at 30 and stays incomplete.
+- Seam: an IP block still passes as dead posts under 10 posts, or under 30 after a live one (`10204`).
 - Trap: yt-dlp calls `match_filter` on listing entries only for extractors with `_RETURN_TYPE = "video"`; fake extractors in tests need it.
 - TikTok photo posts: yt-dlp's `match_filter` collects audio-only posts and skips them; gallery-dl then fetches each by its own URL (300s limit, stops after 3 failures).
 - A photo post enters the yt-dlp archive only once its images are saved; a failed or empty one makes the walk incomplete, a removed one does not.
@@ -220,12 +218,10 @@ Single agent doc for this repo. Read first. Traps: `CLAUDE.md`. Architecture: `R
 
 ### Next: queue, one session each, in order (start here)
 - Code changes go through TriAPI dispatch; autosplitter is the sibling repo `../autosplitter`, imported in-process.
-- First: recorder (started 2026-12-22 08:49) and archiver (09:07) run code predating the split fixes (58de0c8, aacff1f, autosplitter 44dc485).
-  - Restart each once idle. Next free step after that: F55, in its own session.
-  - Recorder idle: no "◉ recording" in `ops health`, no child process, no media file changed in run dirs for 3 minutes.
+- Next step: S2.
+  - Recorder idle before a restart: no "◉ recording" in `ops health`, no child process, no media file changed in run dirs for 3 minutes.
   - Check that twice, 30s apart; the restart command must be conditional on the result.
   - Archiver: the X lane rarely rests; an all-lanes-resting gate did not fire in about 100 minutes. A restart cuts downloads in progress.
-- S1, F55: TikTok walk probe; it can miss posts now and blocks the history re-run.
 - S2, F53 (with F56, F57): `drain.album_item_captions` in `dispatcher/dispatcher/drain.py` and the consumers of `core.media_prep.duet_labels`.
   - Same dispatch: two `media_prep.py` comments still say short groups merge into "a neighbour"; it is the group before.
 - S3, F54 (after S2, so resent albums get right captions): repair trial on one part of msgs 42313-42322 (`_fakeoppa_1797950644`, parts 000-009).
@@ -237,7 +233,7 @@ Single agent doc for this repo. Read first. Traps: `CLAUDE.md`. Architecture: `R
   - Last: `PolicyStore.unmark_deleting`.
 
 ### [Recording-loss-plan.md](Recording-loss-plan.md) - Active, separate plan
-- Left: owner Wi-Fi, history re-run (fix F55 first), cleanup. Delete the file when all are done (owner, 2026-12-21).
+- Left: owner Wi-Fi, history re-run (after S4), cleanup. Delete the file when all are done (owner, 2026-12-21).
 
 ### Duet/solo markers
 - Real sample parts: msgs 42266 (solo), 42267/42271 (duet) of ptr.k04; re-download to re-test `duet_labels`.

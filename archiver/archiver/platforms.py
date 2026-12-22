@@ -974,7 +974,8 @@ class TikTokPlatform(Platform):
             permanent_count = sum(
                 1 for m in yt_logger.errors if _is_permanent_ytdlp_error(m)
             )
-            if permanent_count >= _TIKTOK_WALK_IP_BLOCK_PERMANENT_ERRORS:
+            if (permanent_count >= _TIKTOK_WALK_IP_BLOCK_PERMANENT_ERRORS
+                    and not self._archived_post_resolves(username)):
                 incomplete_reason = (
                     f"{permanent_count} permanent errors and no post extracted; "
                     "IP block suspected"
@@ -994,6 +995,56 @@ class TikTokPlatform(Platform):
         self.last_incomplete = incomplete_reason or photo_reason
 
         return _register_new_files(self.name, username, user_dir, before, db)
+
+    def _archived_post_resolves(self, username: str) -> bool:
+        """True means an archived post still resolves, so the IP is not blocked.
+
+        Several candidates are tried because an archived post may itself be
+        dead by now.
+        """
+        import yt_dlp
+        from yt_dlp.networking.impersonate import ImpersonateTarget
+
+        path = self.archive_path(username)
+        ids: list[str] = []
+        if path.exists():
+            for line in path.read_text(encoding="utf-8", errors="replace").splitlines():
+                parts = line.split()
+                if len(parts) == 2 and parts[0] == "tiktok" and parts[1].isdigit():
+                    ids.append(parts[1])
+        ids.sort(key=int, reverse=True)
+        candidates = ids[:_TIKTOK_WALK_PROBE_CANDIDATES]
+        if not candidates:
+            return False
+
+        pace = self.tt_cfg.pacing
+
+        probe_opts = {
+            "quiet":                       True,
+            "logger":                      _TIKTOK_PROBE_LOGGER,
+            "cookiefile":                  self.tt_cfg.cookies_file,
+            "impersonate":                 ImpersonateTarget.from_str("chrome"),
+            "extractor_retries":           pace.retries,
+            "sleep_interval_requests":     pace.sleep_request_min,
+            "ignore_no_formats_error":     True,
+        }
+
+        last_error = ""
+        for post_id in candidates:
+            url = f"https://www.tiktok.com/@{username}/video/{post_id}"
+            try:
+                with yt_dlp.YoutubeDL(probe_opts) as ydl:
+                    info = ydl.extract_info(url, download=False, process=False)
+            except Exception as e:
+                last_error = str(e).strip()
+                continue
+            if isinstance(info, dict) and info.get("id"):
+                log.info("  session probe @%s: ok (post %s resolves)", username, post_id)
+                return True
+
+        log.info("  session probe @%s: failed (%s)",
+                 username, last_error[:200] or "no error text")
+        return False
 
     def _build_ydl_opts(self, user_dir: Path, date_after: str | None,
                         username: str, photo_ids: list[str] | None = None) -> dict:
@@ -1023,6 +1074,9 @@ class TikTokPlatform(Platform):
                 if non_permanent >= _TIKTOK_WALK_MAX_NON_PERMANENT_ERRORS:
                     reason = f"{non_permanent} non-permanent errors"
                 elif permanent_since_extract >= _TIKTOK_WALK_MAX_PERMANENT_ERRORS_WITHOUT_EXTRACT:
+                    if self._archived_post_resolves(username):
+                        walk_logger.last_success_len = len(walk_logger.errors)
+                        return None
                     reason = (
                         f"{permanent_since_extract} permanent errors "
                         "without a post extracted in between"
@@ -1230,9 +1284,17 @@ _PERMANENT_YTDLP_ERRORS = (
 )
 # An IP block looks identical to dead posts, so an unbroken run of permanent
 # errors is suspect and the walk stops before opening another entry.
+# When a limit is reached, the walk first opens an archived post
+# (_archived_post_resolves): if one resolves these are dead posts and the
+# walk goes on; otherwise a block is assumed.
 _TIKTOK_WALK_MAX_NON_PERMANENT_ERRORS = 10
 _TIKTOK_WALK_MAX_PERMANENT_ERRORS_WITHOUT_EXTRACT = 30
 _TIKTOK_WALK_IP_BLOCK_PERMANENT_ERRORS = 10
+_TIKTOK_WALK_PROBE_CANDIDATES = 3
+
+_TIKTOK_PROBE_LOGGER = logging.getLogger(f"{__name__}.tiktok_probe")
+_TIKTOK_PROBE_LOGGER.addHandler(logging.NullHandler())
+_TIKTOK_PROBE_LOGGER.propagate = False
 
 
 def _is_permanent_ytdlp_error(msg: str) -> bool:

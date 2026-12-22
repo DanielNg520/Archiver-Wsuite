@@ -58,6 +58,7 @@ _YDL_OPTS: list[dict] = []
 _YDL_URLS: list[list[str]] = []
 _YDL_BEHAVIOR: dict[str, object] = {}
 _YDL_OPENED: list[str] = []
+_YDL_PROBED: list[str] = []
 
 
 def check(cond: bool, label: str) -> None:
@@ -235,6 +236,31 @@ class _FakeYoutubeDL:
                 logger.error(msg)
         ret = _YDL_BEHAVIOR.get("ret", 0)
         return int(ret) if ret is not None else 0
+
+    def extract_info(
+        self, url: str, download: bool = True, process: bool = True
+    ) -> dict[str, str]:
+        _YDL_PROBED.append(url)
+        post_id = url.rstrip("/").rsplit("/", 1)[-1]
+        probe_ok = _YDL_BEHAVIOR.get("probe_ok", ())
+        if (
+            isinstance(probe_ok, (list, tuple, set, frozenset))
+            and post_id in probe_ok
+        ):
+            return {"id": post_id}
+        probe_error = _YDL_BEHAVIOR.get("probe_error")
+        msg = (
+            probe_error
+            if isinstance(probe_error, str) and probe_error
+            else (
+                f"ERROR: [TikTok] {post_id}: "
+                "Your IP address is blocked from accessing this post"
+            )
+        )
+        logger = self.opts.get("logger")
+        if logger is not None:
+            logger.error(msg)
+        raise yt_dlp.utils.DownloadError(msg)
 
 
 class _FakePlatform(Platform):
@@ -1102,6 +1128,305 @@ def _test_tiktok_platform() -> None:
         yt_dlp.YoutubeDL = orig_ydl
 
 
+def _test_tiktok_block_probe() -> None:
+    def _dead_entries(prefix: str, count: int) -> list[tuple[dict, str]]:
+        return [
+            (
+                {"id": f"{prefix}_{i}"},
+                f"ERROR: [TikTok] {prefix}_{i}: "
+                "You do not have permission to view this post",
+            )
+            for i in range(count)
+        ]
+
+    orig_ydl = yt_dlp.YoutubeDL
+    yt_dlp.YoutubeDL = _FakeYoutubeDL
+    try:
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            cfg = _make_tiktok_config(
+                tmp,
+                (
+                    "tt_probe_top",
+                    "tt_probe_third",
+                    "tt_probe_all_fail",
+                    "tt_probe_tgprep_only",
+                    "tt_probe_nine",
+                    "tt_probe_35_ok",
+                    "tt_probe_65_ok",
+                    "tt_probe_35_fail",
+                    "tt_probe_dns12",
+                    "tt_probe_leak",
+                ),
+            )
+            db = ItemStore.open(str(tmp / "tiktok_probe.db"))
+            try:
+                plat = TikTokPlatform(cfg)
+                orig_photos = plat._download_photo_posts
+                plat._download_photo_posts = lambda *a, **k: ""
+                try:
+                    _YDL_OPTS.clear()
+                    _YDL_URLS.clear()
+                    _YDL_BEHAVIOR.clear()
+                    _YDL_OPENED.clear()
+                    _YDL_PROBED.clear()
+
+                    plat.seed_archive(
+                        "tt_probe_top",
+                        [
+                            "tiktok 7300000000000000010",
+                            "tiktok 7300000000000000099.tgprep",
+                            "tiktok 7300000000000000020",
+                        ],
+                    )
+                    _YDL_BEHAVIOR.update({
+                        "entries": _dead_entries("p5q", 12),
+                        "probe_ok": ("7300000000000000020",),
+                    })
+                    plat.download("tt_probe_top", db)
+                    check(
+                        plat.last_incomplete == ""
+                        and _YDL_PROBED
+                        == [
+                            "https://www.tiktok.com/@tt_probe_top/video/7300000000000000020"
+                        ],
+                        "5q. 12 dead posts with newest archived post resolving is complete after one lookup of largest numeric id",
+                    )
+
+                    _YDL_OPENED.clear()
+                    _YDL_PROBED.clear()
+                    _YDL_BEHAVIOR.clear()
+                    plat.seed_archive(
+                        "tt_probe_third",
+                        [
+                            "tiktok 7300000000000000010",
+                            "tiktok 7300000000000000030",
+                            "tiktok 7300000000000000020",
+                        ],
+                    )
+                    _YDL_BEHAVIOR.update({
+                        "entries": _dead_entries("p5r", 12),
+                        "probe_ok": ("7300000000000000010",),
+                    })
+                    plat.download("tt_probe_third", db)
+                    check(
+                        plat.last_incomplete == ""
+                        and _YDL_PROBED
+                        == [
+                            "https://www.tiktok.com/@tt_probe_third/video/7300000000000000030",
+                            "https://www.tiktok.com/@tt_probe_third/video/7300000000000000020",
+                            "https://www.tiktok.com/@tt_probe_third/video/7300000000000000010",
+                        ],
+                        "5r. 12 dead posts with third archived post resolving is complete after 3 descending lookups",
+                    )
+
+                    _YDL_OPENED.clear()
+                    _YDL_PROBED.clear()
+                    _YDL_BEHAVIOR.clear()
+                    plat.seed_archive(
+                        "tt_probe_all_fail",
+                        [
+                            "tiktok 7300000000000000010",
+                            "tiktok 7300000000000000020",
+                            "tiktok 7300000000000000030",
+                            "tiktok 7300000000000000040",
+                        ],
+                    )
+                    _YDL_BEHAVIOR.update({
+                        "entries": _dead_entries("p5s", 12),
+                    })
+                    raised_auth = False
+                    try:
+                        plat.download("tt_probe_all_fail", db)
+                    except AuthError:
+                        raised_auth = True
+                    check(
+                        not raised_auth
+                        and plat.last_incomplete != ""
+                        and _YDL_PROBED
+                        == [
+                            "https://www.tiktok.com/@tt_probe_all_fail/video/7300000000000000040",
+                            "https://www.tiktok.com/@tt_probe_all_fail/video/7300000000000000030",
+                            "https://www.tiktok.com/@tt_probe_all_fail/video/7300000000000000020",
+                        ],
+                        "5s. 12 dead posts with 4 failing archived posts is incomplete after 3 lookups without AuthError",
+                    )
+
+                    _YDL_OPENED.clear()
+                    _YDL_PROBED.clear()
+                    _YDL_BEHAVIOR.clear()
+                    plat.seed_archive(
+                        "tt_probe_tgprep_only",
+                        ["tiktok 7300000000000000099.tgprep"],
+                    )
+                    _YDL_BEHAVIOR.update({
+                        "entries": _dead_entries("p5t", 12),
+                        "probe_ok": (
+                            "7300000000000000099",
+                            "7300000000000000099.tgprep",
+                        ),
+                    })
+                    plat.download("tt_probe_tgprep_only", db)
+                    check(
+                        plat.last_incomplete != "" and _YDL_PROBED == [],
+                        "5t. 12 dead posts with only a .tgprep archive line is incomplete with no lookup",
+                    )
+
+                    _YDL_OPENED.clear()
+                    _YDL_PROBED.clear()
+                    _YDL_BEHAVIOR.clear()
+                    plat.seed_archive(
+                        "tt_probe_nine",
+                        ["tiktok 7300000000000000010"],
+                    )
+                    _YDL_BEHAVIOR.update({
+                        "entries": _dead_entries("p5u", 9),
+                        "probe_ok": ("7300000000000000010",),
+                    })
+                    plat.download("tt_probe_nine", db)
+                    check(
+                        plat.last_incomplete == "" and _YDL_PROBED == [],
+                        "5u. 9 dead posts with an archive is complete with no lookup",
+                    )
+
+                    _YDL_OPENED.clear()
+                    _YDL_PROBED.clear()
+                    _YDL_BEHAVIOR.clear()
+                    plat.seed_archive(
+                        "tt_probe_35_ok",
+                        ["tiktok 7300000000000000010"],
+                    )
+                    _YDL_BEHAVIOR.update({
+                        "entries": _dead_entries("p5v", 35)
+                        + [({"id": "p5v_good", "formats": [{"vcodec": "h264"}]}, None)],
+                        "probe_ok": ("7300000000000000010",),
+                    })
+                    plat.download("tt_probe_35_ok", db)
+                    check(
+                        len(_YDL_OPENED) == 36
+                        and plat.last_incomplete == ""
+                        and len(_YDL_PROBED) == 1,
+                        "5v. 35 dead posts then a good one with resolving probe opens all 36, is complete, with 1 lookup",
+                    )
+
+                    _YDL_OPENED.clear()
+                    _YDL_PROBED.clear()
+                    _YDL_BEHAVIOR.clear()
+                    plat.seed_archive(
+                        "tt_probe_65_ok",
+                        ["tiktok 7300000000000000010"],
+                    )
+                    _YDL_BEHAVIOR.update({
+                        "entries": _dead_entries("p5w", 65)
+                        + [({"id": "p5w_good", "formats": [{"vcodec": "h264"}]}, None)],
+                        "probe_ok": ("7300000000000000010",),
+                    })
+                    plat.download("tt_probe_65_ok", db)
+                    check(
+                        len(_YDL_OPENED) == 66
+                        and plat.last_incomplete == ""
+                        and len(_YDL_PROBED) == 2,
+                        "5w. 65 dead posts then a good one with resolving probe opens all 66, is complete, with 2 lookups",
+                    )
+
+                    _YDL_OPENED.clear()
+                    _YDL_PROBED.clear()
+                    _YDL_BEHAVIOR.clear()
+                    plat.seed_archive(
+                        "tt_probe_35_fail",
+                        [
+                            "tiktok 7300000000000000010",
+                            "tiktok 7300000000000000020",
+                            "tiktok 7300000000000000030",
+                        ],
+                    )
+                    _YDL_BEHAVIOR.update({
+                        "entries": _dead_entries("p5x", 35)
+                        + [({"id": "p5x_good", "formats": [{"vcodec": "h264"}]}, None)],
+                    })
+                    plat.download("tt_probe_35_fail", db)
+                    check(
+                        len(_YDL_OPENED) == 30
+                        and "Skipping the remaining entries" in plat.last_incomplete
+                        and _YDL_PROBED
+                        == [
+                            "https://www.tiktok.com/@tt_probe_35_fail/video/7300000000000000030",
+                            "https://www.tiktok.com/@tt_probe_35_fail/video/7300000000000000020",
+                            "https://www.tiktok.com/@tt_probe_35_fail/video/7300000000000000010",
+                        ],
+                        "5x. 35 dead posts then a good one with failing probe opens 30, skips remaining, and probes 3 archived ids once",
+                    )
+
+                    _YDL_OPENED.clear()
+                    _YDL_PROBED.clear()
+                    _YDL_BEHAVIOR.clear()
+                    plat.seed_archive(
+                        "tt_probe_dns12",
+                        ["tiktok 7300000000000000010"],
+                    )
+                    _YDL_BEHAVIOR.update({
+                        "entries": [
+                            (
+                                {"id": f"p5y_{i}"},
+                                f"ERROR: [TikTok] p5y_{i}: Unable to download webpage: "
+                                "<urlopen error [Errno -2] Name or service not known>",
+                            )
+                            for i in range(12)
+                        ]
+                        + [({"id": "p5y_good", "formats": [{"vcodec": "h264"}]}, None)],
+                        "probe_ok": ("7300000000000000010",),
+                    })
+                    plat.download("tt_probe_dns12", db)
+                    check(
+                        len(_YDL_OPENED) == 10
+                        and plat.last_incomplete != ""
+                        and _YDL_PROBED == [],
+                        "5y. 12 DNS errors with a resolving archive opens 10, is incomplete, with no lookup",
+                    )
+
+                    _YDL_OPENED.clear()
+                    _YDL_PROBED.clear()
+                    _YDL_BEHAVIOR.clear()
+                    plat.seed_archive(
+                        "tt_probe_leak",
+                        [
+                            "tiktok 7300000000000000010",
+                            "tiktok 7300000000000000020",
+                        ],
+                    )
+                    _YDL_BEHAVIOR.update({
+                        "entries": _dead_entries("p5z", 35)
+                        + [({"id": "p5z_good", "formats": [{"vcodec": "h264"}]}, None)],
+                        "probe_ok": ("7300000000000000010",),
+                        "probe_error": (
+                            "ERROR: [TikTok] 7300000000000000020: "
+                            "Video not available, status code 100001"
+                        ),
+                    })
+                    plat.download("tt_probe_leak", db)
+                    check(
+                        len(_YDL_OPENED) == 36
+                        and plat.last_incomplete == ""
+                        and _YDL_PROBED
+                        == [
+                            "https://www.tiktok.com/@tt_probe_leak/video/7300000000000000020",
+                            "https://www.tiktok.com/@tt_probe_leak/video/7300000000000000010",
+                        ],
+                        "5z. 35 dead posts then a good one with a retryable probe error opens all 36, is complete, with 2 lookups",
+                    )
+                finally:
+                    plat._download_photo_posts = orig_photos
+            finally:
+                db.close()
+    finally:
+        _YDL_OPTS.clear()
+        _YDL_URLS.clear()
+        _YDL_BEHAVIOR.clear()
+        _YDL_OPENED.clear()
+        _YDL_PROBED.clear()
+        yt_dlp.YoutubeDL = orig_ydl
+
+
 def _test_tiktok_photos() -> None:
     orig_run = ap.subprocess.run
     orig_sleep = ap.time.sleep
@@ -1677,6 +2002,7 @@ def _run_tests() -> None:
     _test_classifier_table()
     _test_x_platform()
     _test_tiktok_platform()
+    _test_tiktok_block_probe()
     _test_tiktok_photos()
     _test_orchestrator_archive_user()
     _test_lane_fairness()
