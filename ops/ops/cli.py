@@ -8,7 +8,8 @@ ops.cli
   ops load [name]      start + enable managed services (all, or just one)
   ops unload [name]    stop + disable managed services (all, or just one —
                        stop a single worker while you edit its config,
-                       then `ops load <name>` to bring it back)
+                       then `ops load <name>` to bring it back;
+                       --keep-enabled stops without disabling)
   ops restart <name>   restart one service (dispatcher|recorder|archiver)
   ops update           on a codebase change: drain the dispatcher cleanly,
                        uv-tool-reinstall the changed packages, reload + watch
@@ -224,11 +225,15 @@ def cmd_unload(args: argparse.Namespace) -> int:
     argv that the service manager confirms (live, not cached — see
     health.foreground_pid) it does NOT own — the same procgroup.terminate_pid
     `recorder stop` already uses — so an orphaned manual run doesn't survive
-    `ops unload`."""
+    `ops unload`. With `--keep-enabled`, stops the entry without disabling
+    it; `recorder record` uses this so a reboot or kill mid-recording does
+    not leave the recorder off."""
+    keep_enabled = getattr(args, "keep_enabled", False)
     rc = 0
     for name, label in _selected_jobs(args):
         if _service.definition_exists(label):
-            ok, msg = _service.unload(label)
+            ok, msg = (_service.stop(label) if keep_enabled
+                       else _service.unload(label))
             print(f"{name}: {msg}" if ok else f"{name}: unload failed — {msg}")
             rc = rc or (0 if ok else 1)
         if name not in LABELS:
@@ -557,6 +562,8 @@ def _build_parser() -> argparse.ArgumentParser:
                                        "its config while it's stopped)")
     ul.add_argument("service", nargs="?", choices=job_names,
                     help="unload only this job (default: all)")
+    ul.add_argument("--keep-enabled", action="store_true",
+                    help="stop the job(s) without disabling them at boot")
     r = sub.add_parser("restart", help="restart one service")
     r.add_argument("service", choices=list(LABELS))
     up = sub.add_parser(

@@ -3,7 +3,6 @@
 Single agent doc for this repo. Read first. Traps: `CLAUDE.md`. Architecture: `README.md`. Code map: `DESIGN.md`.
 
 ## Findings
-- F46 [medium · 1 · 2026-12-21→2026-12-21] `recorder/recorder/cli.py`: `/record` disables the recorder unit; a reboot or kill mid-recording leaves it off (verified by source).
 - F47 [medium · 1 · 2026-12-21→2026-12-21] `archiver/archiver/platforms.py`: failed TikTok walks close the full-history gate (verified by source).
 - F39 [medium · 2 · 2026-12-04→2026-12-04] `recorder record` (bot `/record`): hung hours after `InstanceLock`, before `tiktok.lock`; cause unknown (verified). Next time: `kill -USR1 <pid>`, read `~/.local/log/record/<handle>.log`.
 
@@ -66,6 +65,9 @@ Single agent doc for this repo. Read first. Traps: `CLAUDE.md`. Architecture: `R
 - Media writers publish atomically (convert stages hidden `.<name>` via `.tgtmp`, rename reveals; split parts hidden until published; send-time temp dotfile); sweep dotfile/extension filters plus Seams 6/7 keep debris out.
 - `recorder record --user X` reloads the service on every exit path; `--no-reload` only when the caller reloads itself.
 - `ops unload recorder` also SIGTERMs a manual `recorder record` (`health.foreground_pid`), touching `recorder_suppress_reload_flag` so it skips its reload.
+- `recorder record` stops the service with `ops unload recorder --keep-enabled`, so a reboot mid-recording brings it back; plain `ops unload` still disables.
+- A `/record` killed by a signal is reloaded by the bot (`loop._reload_recorder_if_killed`), unless the suppress flag is set or another manual run is alive.
+- Seam: a killed terminal `recorder record`, or a `/record` killed after a bot restart, leaves the recorder down until reboot or `ops load recorder`.
 - `recorder record` polls up to 600s to take `InstanceLock("recorder")` (`_acquire_recorder_lock`); the pid file is never waited on. A stopped manual run may still be remuxing.
 - Recorder CLI processes dump all thread stacks to stderr on `SIGUSR1` (`faulthandler`). Trap: a process started before 2026-12-04 dies on SIGUSR1.
 - Dispatcher whole-batch failures always set `retry_after` (`stall_backoff_s`, 300s); schema v5 `items.retry_after` gates `claim_next`/`claim_batch`.

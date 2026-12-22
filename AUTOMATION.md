@@ -261,14 +261,11 @@ ops unload recorder   # stop just one while you edit its config
 > --now` and `ops unload` is `disable --now`, so unloading removes the worker
 > from the boot set too, not just the running set.
 >
-> A manual `recorder record --user X` runs with the service unloaded (it
-> refuses to start otherwise), and re-runs `ops load recorder` on exit to close
-> that gap — so the recorder self-restores its boot-enablement when the record
-> ends. Pass `--no-reload` to opt out. **Fixed 2026-07-29:** the second Ctrl-C
-> during a manual record calls `os._exit(130)`, which skips the `finally` that
-> did the reload — a double Ctrl-C used to strand the recorder disabled and
-> stopped, silently and permanently off at boot. The signal handler now does
-> that cleanup itself before the hard exit.
+> A manual `recorder record --user X` stops the running service first with
+> `ops unload recorder --keep-enabled`, which leaves it in the boot set, and
+> runs `ops load recorder` on exit. Pass `--no-reload` to opt out. A reboot
+> mid-recording brings the recorder back. If a bot-started `/record` is killed,
+> the bot reloads the service; after a killed terminal run, use `ops load recorder`.
 
 There is no direct-send rollback path. If the dispatcher is unhealthy, stop the
 services, fix or re-authenticate the dispatcher, and let the durable `pending`

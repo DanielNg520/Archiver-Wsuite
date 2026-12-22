@@ -252,7 +252,7 @@ def cmd_record(args: argparse.Namespace) -> int:
         ops_bin = _resolve_ops_bin()
         if ops_bin:
             try:
-                subprocess.run([ops_bin, "unload", "recorder"], timeout=_UNLOAD_TIMEOUT_S)
+                subprocess.run([ops_bin, "unload", "recorder", "--keep-enabled"], timeout=_UNLOAD_TIMEOUT_S)
             except (OSError, subprocess.TimeoutExpired) as e:
                 log.warning("could not run ops unload recorder: %s", e)
         else:
@@ -288,6 +288,8 @@ def cmd_record(args: argparse.Namespace) -> int:
 
     with contextlib.ExitStack() as _held:
         _held.callback(instance_lock.__exit__, None, None, None)
+        # Clear any stale suppress-reload flag left by a killed prior run before writing our pid.
+        _paths.recorder_suppress_reload_flag().unlink(missing_ok=True)
         pid_path.parent.mkdir(parents=True, exist_ok=True)
         pid_path.write_text(str(os.getpid()))
 
@@ -312,9 +314,9 @@ def cmd_record(args: argparse.Namespace) -> int:
             if machine._stop.is_set():
                 log.warning("second signal — forcing exit", extra={"ev": "stop"})
                 # os._exit skips `finally`, so do the cleanup the exit is about to
-                # bypass RIGHT HERE. Manual record runs with the service unloaded
-                # (i.e. `disable --now` — off at boot too); without this, a double
-                # Ctrl-C strands the recorder disabled, silently and permanently.
+                # bypass RIGHT HERE. Manual record runs with the service stopped
+                # (still enabled); without this, a double Ctrl-C leaves the
+                # recorder down until the next reboot.
                 pid_path.unlink(missing_ok=True)
                 if _should_reload():
                     _reload_recorder_service()

@@ -6,7 +6,7 @@ Code is written through TriAPI; Claude plans, checks and applies. TriAPI cost pe
 ## Progress
 - [x] Session 1: archiver deletes recorder parts (F44)
 - [x] Session 2: lost recordings visible in health (F45)
-- [ ] Session 3: `/record` leaves recorder off (F46)
+- [x] Session 3: `/record` leaves recorder off (F46)
 - [ ] Session 4: failed TikTok scans count as complete (F47)
 - [ ] Owner: Wi-Fi
 - [ ] Cleanup
@@ -30,8 +30,8 @@ Code is written through TriAPI; Claude plans, checks and applies. TriAPI cost pe
 ## Session 3: `/record` must not leave the recorder off
 - `recorder record` calls `ops unload`, which disables the unit; only a clean exit enables it again.
 - Add a stop-only option to `ops unload` that keeps the service enabled, on systemd and launchd; `recorder record` uses it.
-- If the process is killed without a reboot, the bot's existing `/record` waiter reloads the service.
-- Uncovered: a killed terminal run stays down until reboot. Plain `ops unload recorder` still disables.
+- If the process is killed without a reboot, the bot's `/record` waiter runs `ops load recorder`.
+- Uncovered: a killed terminal run, or a `/record` killed after a bot restart, stays down until reboot. Plain `ops unload recorder` still disables.
 - Tests: normal exit, kill, deliberate unload.
 
 ## Session 4: failed TikTok scans count as complete

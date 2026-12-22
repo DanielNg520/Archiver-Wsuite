@@ -18,6 +18,7 @@ platform-blind:
   uninstall(label) -> None
   load(label)   -> (ok: bool, msg: str) # start + enable
   unload(label) -> (ok: bool, msg: str) # stop + disable
+  stop(label)   -> (ok: bool, msg: str) # stop without disabling
   restart(label)-> (ok: bool, msg: str)
   definition_exists(label) -> bool
   running_pid(label) -> int | None      # managed pid if the OS exposes one
@@ -156,6 +157,10 @@ if sys.platform == "darwin":                          # ── macOS / launchd �
                            capture_output=True, text=True)
         return (r.returncode == 0, "unloaded" if r.returncode == 0 else r.stderr.strip())
 
+    def stop(label: str) -> "tuple[bool, str]":
+        """`launchctl unload` without `-w` never persists a disable, so login reloads the plist."""
+        return unload(label)
+
     def restart(label: str) -> "tuple[bool, str]":
         uid = subprocess.run(["id", "-u"], capture_output=True, text=True).stdout.strip()
         r = subprocess.run(
@@ -287,6 +292,12 @@ else:                                                 # ── Linux / systemd �
         r = subprocess.run(["systemctl", "--user", "disable", "--now", unit],
                            capture_output=True, text=True)
         return (r.returncode == 0, "unloaded" if r.returncode == 0 else r.stderr.strip())
+
+    def stop(label: str) -> "tuple[bool, str]":
+        unit = f"{label}.timer" if _timer_path(label).exists() else f"{label}.service"
+        r = subprocess.run(["systemctl", "--user", "stop", unit],
+                           capture_output=True, text=True)
+        return (r.returncode == 0, "stopped" if r.returncode == 0 else r.stderr.strip())
 
     def restart(label: str) -> "tuple[bool, str]":
         r = subprocess.run(["systemctl", "--user", "restart", f"{label}.service"],

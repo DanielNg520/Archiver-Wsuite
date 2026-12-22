@@ -14,7 +14,9 @@ from pathlib import Path
 from typing import Any
 
 import core.heartbeat
+import core.paths
 from core.daily_report import format_daily_report, load_daily_summary
+from .. import health
 from . import actions, catalog, commands
 from .actions import send_and_track as _send_and_track
 from .telegram import BotAPI, TelegramError
@@ -34,6 +36,20 @@ def _format_failure(action: str, rc: int, out: str) -> str:
     return f"{action} failed (exit {rc})"
 
 
+def _reload_recorder_if_killed(rc: int, ops_bin: str | None) -> None:
+    if rc >= 0 or ops_bin is None:
+        return
+    flag = core.paths.recorder_suppress_reload_flag()
+    if flag.exists():
+        flag.unlink(missing_ok=True)
+        return
+    if health.foreground_pid("recorder") is not None:
+        return
+    load_rc, load_out = commands.run_cli([ops_bin, "load", "recorder"])
+    if load_rc != 0:
+        log.warning("ops load recorder failed (exit %d): %s", load_rc, load_out)
+
+
 def _wait_record_thread(
     api: Any,
     state: Any,
@@ -42,8 +58,10 @@ def _wait_record_thread(
     chat_id: int,
     handle: str,
     clock: Callable[[], float],
+    ops_bin: str | None = None,
 ) -> None:
     rc, out = commands.wait_record(proc, log_file)
+    _reload_recorder_if_killed(rc, ops_bin)
     if rc == 0:
         return
     if rc == 3:
@@ -180,6 +198,7 @@ def _handle_command(
 
         if proc.poll() is not None:
             rc, out = commands.wait_record(proc, log_file)
+            _reload_recorder_if_killed(rc, bins.get("ops"))
             if rc == 0:
                 reply = f"Recorded @{handle}."
             elif rc == 3:
@@ -190,7 +209,7 @@ def _handle_command(
         else:
             thread = threading.Thread(
                 target=_wait_record_thread,
-                args=(api, state, proc, log_file, chat_id, handle, clock),
+                args=(api, state, proc, log_file, chat_id, handle, clock, bins.get("ops")),
                 daemon=True,
             )
             thread.start()

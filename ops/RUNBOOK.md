@@ -22,6 +22,7 @@ ops health                 # is everything alive? queue depth? disk?
 ops watch                  # same, auto-refreshing
 ops load                   # start + enable all workers (all, or `ops load <name>`)
 ops unload                 # stop + disable all (kills orphaned trees too)
+ops unload <name> --keep-enabled  # stop now, still start at boot
 ops restart dispatcher     # restart one (dispatcher|recorder|archiver)
 ops update                 # redeploy on a code change (see "Updating the code")
 ```

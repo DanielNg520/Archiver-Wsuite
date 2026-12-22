@@ -137,7 +137,8 @@ def _is_detach(tool: str, args: tuple[str, ...]) -> bool:
     if verb in ("install", "uninstall", "update"):
         return True
     if verb in ("load", "unload"):
-        target = args[1] if len(args) > 1 else None
+        rest = _strip_leading_options(args[1:])
+        target = rest[0] if rest else None
         return target is None or target == "bot"
     if verb == "restart":
         target = args[1] if len(args) > 1 else None

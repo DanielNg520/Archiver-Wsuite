@@ -12,9 +12,12 @@ assertion, nonzero exit on first failure.
 
 from __future__ import annotations
 
+import argparse
 import io
 import json
 import os
+import signal
+import subprocess
 import sys
 import tempfile
 import urllib.error
@@ -24,10 +27,12 @@ from pathlib import Path
 from typing import Any
 
 import core.heartbeat
+import core.paths
 from core.daily_report import record_user_scan
 from core.env import read_env_file
 from core.store import ItemStore
 from core.platform import service
+import ops.cli
 from ops.bot import commands, loop
 from ops.bot.state import BotState
 from ops.bot.telegram import BotAPI, TelegramError
@@ -1223,6 +1228,234 @@ def test_start_record_persists_log() -> None:
         )
 
 
+def test_service_stop_keeps_enabled() -> None:
+    if sys.platform == "darwin":
+        print("skip: core.platform.service checks on macOS")
+        return
+
+    orig_systemd_user = service._SYSTEMD_USER
+    orig_run = service.subprocess.run
+    calls: list[list[str]] = []
+    next_result = subprocess.CompletedProcess([], 0, stdout="", stderr="")
+
+    def fake_run(cmd: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        calls.append(list(cmd))
+        return next_result
+
+    try:
+        with tempfile.TemporaryDirectory() as td:
+            service._SYSTEMD_USER = Path(td)
+            service.subprocess.run = fake_run
+
+            res_ok = service.stop("com.duy.recorder")
+            ok(res_ok == (True, "stopped"), "service.stop: success returns (True, 'stopped')")
+            ok(
+                calls[-1] == ["systemctl", "--user", "stop", "com.duy.recorder.service"],
+                "service.stop: runs systemctl --user stop",
+            )
+            ok(
+                "disable" not in calls[-1] and "--now" not in calls[-1],
+                "service.stop: omits disable and --now",
+            )
+
+            next_result = subprocess.CompletedProcess([], 1, stdout="", stderr="  unit failed \n")
+            res_err = service.stop("com.duy.recorder")
+            ok(res_err == (False, "unit failed"), "service.stop: failure returns stripped stderr")
+
+            next_result = subprocess.CompletedProcess([], 0, stdout="", stderr="")
+            res_unload = service.unload("com.duy.recorder")
+            ok(res_unload == (True, "unloaded"), "service.unload: success returns (True, 'unloaded')")
+            ok(
+                calls[-1] == ["systemctl", "--user", "disable", "--now", "com.duy.recorder.service"],
+                "service.unload: still runs disable --now",
+            )
+    finally:
+        service._SYSTEMD_USER = orig_systemd_user
+        service.subprocess.run = orig_run
+
+
+def test_unload_keep_enabled() -> None:
+    orig_def_exists = ops.cli._service.definition_exists
+    orig_stop = ops.cli._service.stop
+    orig_unload = ops.cli._service.unload
+    orig_fg_pid = ops.cli._health.foreground_pid
+    orig_term_pid = ops.cli._procgroup.terminate_pid
+    orig_flag = ops.cli._paths.recorder_suppress_reload_flag
+
+    stop_calls: list[str] = []
+    unload_calls: list[str] = []
+    term_calls: list[int] = []
+    fg_pid: int | None = None
+
+    try:
+        with tempfile.TemporaryDirectory() as td:
+            flag_path = Path(td) / "suppress_reload"
+
+            def fake_stop(label: str) -> tuple[bool, str]:
+                stop_calls.append(label)
+                return (True, "stopped")
+
+            def fake_unload(label: str) -> tuple[bool, str]:
+                unload_calls.append(label)
+                return (True, "unloaded")
+
+            def fake_term_pid(pid: int) -> bool:
+                term_calls.append(pid)
+                return True
+
+            ops.cli._service.definition_exists = lambda label: True
+            ops.cli._service.stop = fake_stop
+            ops.cli._service.unload = fake_unload
+            ops.cli._health.foreground_pid = lambda name: fg_pid
+            ops.cli._procgroup.terminate_pid = fake_term_pid
+            ops.cli._paths.recorder_suppress_reload_flag = lambda: flag_path
+
+            rc1 = ops.cli.cmd_unload(argparse.Namespace(service="recorder", keep_enabled=True))
+            ok(rc1 == 0, "unload keep_enabled: returns 0")
+            ok(len(stop_calls) == 1 and unload_calls == [], "unload keep_enabled: calls only stop")
+            ok(term_calls == [] and not flag_path.exists(), "unload keep_enabled: no fg pid skips flag/kill")
+
+            stop_calls.clear()
+            unload_calls.clear()
+            rc2 = ops.cli.cmd_unload(argparse.Namespace(service="recorder"))
+            ok(rc2 == 0, "unload default: returns 0")
+            ok(len(unload_calls) == 1 and stop_calls == [], "unload default: calls only unload")
+
+            stop_calls.clear()
+            unload_calls.clear()
+            fg_pid = 43210
+            rc3 = ops.cli.cmd_unload(argparse.Namespace(service="recorder", keep_enabled=True))
+            ok(rc3 == 0, "unload keep_enabled with pid: returns 0")
+            ok(len(stop_calls) == 1 and unload_calls == [], "unload keep_enabled with pid: calls only stop")
+            ok(term_calls == [43210], "unload keep_enabled with pid: terminates fg pid")
+            ok(flag_path.exists(), "unload keep_enabled with pid: creates suppress reload flag")
+    finally:
+        ops.cli._service.definition_exists = orig_def_exists
+        ops.cli._service.stop = orig_stop
+        ops.cli._service.unload = orig_unload
+        ops.cli._health.foreground_pid = orig_fg_pid
+        ops.cli._procgroup.terminate_pid = orig_term_pid
+        ops.cli._paths.recorder_suppress_reload_flag = orig_flag
+
+
+def test_reload_recorder_if_killed() -> None:
+    orig_run_cli = loop.commands.run_cli
+    orig_fg_pid = loop.health.foreground_pid
+    orig_flag = core.paths.recorder_suppress_reload_flag
+
+    cli_calls: list[list[str]] = []
+    fg_pid: int | None = None
+
+    def fake_run_cli(argv: list[str]) -> tuple[int, str]:
+        cli_calls.append(list(argv))
+        return (0, "")
+
+    try:
+        with tempfile.TemporaryDirectory() as td:
+            flag_path = Path(td) / "suppress_reload"
+            loop.commands.run_cli = fake_run_cli
+            loop.health.foreground_pid = lambda name: fg_pid
+            core.paths.recorder_suppress_reload_flag = lambda: flag_path
+
+            for rc in (0, 1, 3):
+                loop._reload_recorder_if_killed(rc, "/x/ops")
+            ok(cli_calls == [], "reload_recorder: rc 0, 1, 3 never load")
+
+            loop._reload_recorder_if_killed(-9, "/x/ops")
+            ok(
+                cli_calls == [["/x/ops", "load", "recorder"]],
+                "reload_recorder: rc -9 loads recorder once",
+            )
+
+            cli_calls.clear()
+            loop._reload_recorder_if_killed(-9, None)
+            ok(cli_calls == [], "reload_recorder: ops_bin=None does nothing")
+
+            flag_path.touch()
+            loop._reload_recorder_if_killed(-15, "/x/ops")
+            ok(cli_calls == [], "reload_recorder: suppress flag blocks load")
+            ok(not flag_path.exists(), "reload_recorder: suppress flag is removed")
+
+            fg_pid = 99999
+            loop._reload_recorder_if_killed(-9, "/x/ops")
+            ok(cli_calls == [], "reload_recorder: live recorder pid skips load")
+    finally:
+        loop.commands.run_cli = orig_run_cli
+        loop.health.foreground_pid = orig_fg_pid
+        core.paths.recorder_suppress_reload_flag = orig_flag
+
+
+def test_wait_record_thread_reloads_after_kill() -> None:
+    orig_run_cli = loop.commands.run_cli
+    orig_fg_pid = loop.health.foreground_pid
+    orig_flag = core.paths.recorder_suppress_reload_flag
+
+    events: list[tuple[str, Any]] = []
+
+    class FakeAPI:
+        def __init__(self) -> None:
+            self.sent: list[tuple[int, str]] = []
+
+        def send_message(self, chat_id: int, text: str) -> int:
+            self.sent.append((chat_id, text))
+            events.append(("send", (chat_id, text)))
+            return len(self.sent)
+
+    def fake_run_cli(argv: list[str]) -> tuple[int, str]:
+        events.append(("load", list(argv)))
+        return (0, "")
+
+    try:
+        with tempfile.TemporaryDirectory() as td:
+            flag_path = Path(td) / "suppress_reload"
+            state_dir = Path(td) / "state"
+            state_dir.mkdir()
+            state = BotState(state_dir)
+            api = FakeAPI()
+
+            loop.commands.run_cli = fake_run_cli
+            loop.health.foreground_pid = lambda name: None
+            core.paths.recorder_suppress_reload_flag = lambda: flag_path
+
+            log_file = open(Path(td) / "record.log", "w+b")
+            proc = subprocess.Popen(
+                [sys.executable, "-c", "import time; time.sleep(60)"],
+                stdout=log_file,
+                stderr=subprocess.STDOUT,
+            )
+            try:
+                os.kill(proc.pid, signal.SIGKILL)
+                loop._wait_record_thread(
+                    api,
+                    state,
+                    proc,
+                    log_file,
+                    777,
+                    "alice",
+                    lambda: 1000.0,
+                    ops_bin="/x/ops",
+                )
+            finally:
+                if proc.poll() is None:
+                    proc.kill()
+                    proc.wait()
+                log_file.close()
+
+            ok(len(api.sent) == 1, "wait_record_thread: sends one message")
+            ok(
+                "record failed (exit -9)" in api.sent[0][1],
+                "wait_record_thread: message contains record failed (exit -9)",
+            )
+            ok(
+                events == [("load", ["/x/ops", "load", "recorder"]), ("send", api.sent[0])],
+                "wait_record_thread: load runs before Telegram message",
+            )
+    finally:
+        loop.commands.run_cli = orig_run_cli
+        loop.health.foreground_pid = orig_fg_pid
+        core.paths.recorder_suppress_reload_flag = orig_flag
+
+
 def main() -> int:
     print("ops.bot selftest")
     test_parse_command()
@@ -1238,6 +1471,10 @@ def main() -> int:
     test_loop_broadcast_retry_nonblocking()
     test_broadcast_end_replaces_start()
     test_start_record_persists_log()
+    test_service_stop_keeps_enabled()
+    test_unload_keep_enabled()
+    test_reload_recorder_if_killed()
+    test_wait_record_thread_reloads_after_kill()
     test_usage_hint()
     test_daily_command_and_state()
     test_loop_daily_report()

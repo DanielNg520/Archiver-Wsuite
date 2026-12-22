@@ -159,6 +159,10 @@ def test_catalog_parse() -> None:
     ok(catalog.parse("/restart bot").detach is True, "parse: /restart bot detach is True")
     ok(catalog.parse("/o unload").detach is True, "parse: /o unload detach is True")
     ok(catalog.parse("/o unload bot").detach is True, "parse: /o unload bot detach is True")
+    ok(catalog.parse("/o unload --keep-enabled bot").detach is True, "parse: /o unload --keep-enabled bot detach is True")
+    ok(catalog.parse("/o unload bot --keep-enabled").detach is True, "parse: /o unload bot --keep-enabled detach is True")
+    ok(catalog.parse("/o unload --keep-enabled").detach is True, "parse: /o unload --keep-enabled detach is True")
+    ok(catalog.parse("/o unload --keep-enabled recorder").detach is False, "parse: /o unload --keep-enabled recorder detach is False")
     ok(catalog.parse("/restart dispatcher").detach is False, "parse: /restart dispatcher detach is False")
     ok(catalog.parse("/o restart dispatcher").detach is False, "parse: /o restart dispatcher detach is False")
 
