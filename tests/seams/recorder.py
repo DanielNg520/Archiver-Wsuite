@@ -134,6 +134,48 @@ def test_recordings_reconcile_seam(tmp: Path) -> None:
     finally:
         db.close()
 
+    split_out = tmp / "recorder-split-out"
+    _write_media(split_out / "eve" / "eve_99.mp4", b"RECONCILE-SPLIT-BYTES")
+    parts_dir = tmp / "recorder-split-parts"
+    part1 = _write_media(parts_dir / "eve_99_part1.mp4", b"RECONCILE-PART-1")
+    part2 = _write_media(parts_dir / "eve_99_part2.mp4", b"RECONCILE-PART-2")
+    parts = [part1, part2]
+
+    orig_prepare = media_prep.prepare
+    orig_duet_labels = media_prep.duet_labels
+    db = _fresh_db()
+    try:
+        def _stub_prepare(
+            path: object, split_seconds: object = None,
+        ) -> media_prep.PrepResult:
+            return media_prep.PrepResult(
+                outputs=parts, transformed=True, individual=True,
+            )
+
+        media_prep.prepare = _stub_prepare
+        media_prep.duet_labels = lambda *_args, **_kwargs: ["solo", "duet"]
+        reports = reconcile_recordings(db, str(split_out))
+        total = sum(r.inserted for r in reports)
+        ok(total == 2, "reconcile_recordings queued both split parts")
+        row1 = db.get(db.id_of(str(part1)))
+        row2 = db.get(db.id_of(str(part2)))
+        ok(
+            row1.caption == f"@eve · tiktok · live · {part1.stem} #live · solo",
+            "reconciled split part 1 caption carries solo label",
+        )
+        ok(
+            row2.caption == f"@eve · tiktok · live · {part2.stem} #live · duet",
+            "reconciled split part 2 caption carries duet label",
+        )
+        ok(
+            row1.group_key is not None and row1.group_key == row2.group_key,
+            "reconciled split parts share one non-null group_key",
+        )
+    finally:
+        media_prep.prepare = orig_prepare
+        media_prep.duet_labels = orig_duet_labels
+        db.close()
+
 # ══════════════════════════════════════════════════════════════════════════════
 # Seam 17 — recorder live enqueue goes through core.ingest with the recorder's
 # identifier scheme intact, and inherits ingest's dedup-collapse: bytes already

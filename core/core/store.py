@@ -438,6 +438,18 @@ class ItemStore:
         ).fetchone()
         return r["id"] if r else None
 
+    def group_item_ids(self, platform: str, username: str, group_key: str) -> list[int]:
+        """Ids of every row of one album group, whatever its status, in send
+        order. The dispatcher numbers a live's parts across several albums
+        with this; sent rows count, so numbers stay stable."""
+        rows = self.conn.execute(
+            """SELECT id FROM items
+               WHERE platform=? AND username=? AND group_key=?
+               ORDER BY priority ASC, discovered_at ASC, id ASC""",
+            (platform, username, group_key),
+        ).fetchall()
+        return [r["id"] for r in rows]
+
     def distinct_destinations(self) -> "list[tuple[str, int | None]]":
         """Every distinct explicit (chat_id, topic_id) currently in the queue —
         the rows whose chat_id is set (orphaned / topic-routed items). Powers
@@ -651,7 +663,7 @@ class ItemStore:
                 if cur.rowcount == len(ids):
                     full = cur.execute(
                         f"SELECT * FROM items WHERE id IN ({placeholders})"
-                        " ORDER BY priority ASC, discovered_at ASC",
+                        " ORDER BY priority ASC, discovered_at ASC, id ASC",
                         ids,
                     ).fetchall()
                     return [Item.from_row(r) for r in full]
@@ -694,7 +706,7 @@ class ItemStore:
                    AND platform=? AND username=? AND source=?
                    AND {group_disc_sql}=?
                    AND IFNULL(chat_id,'')=? AND IFNULL(topic_id,-1)=?
-                 ORDER BY priority ASC, discovered_at ASC""",
+                 ORDER BY priority ASC, discovered_at ASC, id ASC""",
             (now_iso(), anchor["platform"], anchor["username"], anchor["source"],
              anchor["group_disc"], anchor["chat_disc"], anchor["topic_disc"]),
         ).fetchall()

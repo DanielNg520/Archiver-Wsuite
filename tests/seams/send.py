@@ -451,30 +451,36 @@ def test_split_album_seam(tmp: Path) -> None:
     ok(cap == "@alice · tiktok · live · bigvideo #live",
        "split album caption is the recorder format with the _partNNN token stripped, "
        "named once — not a list of raw part filenames")
-    ok(fake.album_item_captions[0] is None,
-       "unlabelled split parts keep caption-on-first-item only")
     store = ItemStore.open(db_file)
     ok(store.counts_by_status().get("sent", 0) == 3,
        "all three part rows are terminal 'sent'")
     store.close()
 
+    def _add_parts(db_path: str, gk: str, rows: list[tuple[str, str]],
+                   id_prefix: str, byte_start: int) -> None:
+        s = ItemStore.open(db_path)
+        for idx, (stem, part_cap) in enumerate(rows):
+            f = _write_media(tmp / "tiktok" / "alice" / f"{stem}.mp4",
+                             bytes([byte_start + idx]) * 300)
+            s.add_item(source="recorder", platform="tiktok", username="alice",
+                       identifier=f"{id_prefix}_p{idx:03d}", file_path=str(f),
+                       priority=10, group_key=gk,
+                       caption=part_cap,
+                       content_hash=full_hash(f))
+        s.close()
+
     gk2 = split_group_key("tiktok", "alice", "dvid")
     db_file2 = str(tmp / "seam23b.db")
-    store2 = ItemStore.open(db_file2)
     duet_captions = [
         "@alice · tiktok · live · dvid_part000 · solo",
         "@alice · tiktok · live · dvid_part001 · duet",
         "@alice · tiktok · live · dvid_part002",
     ]
-    for n, part_cap in enumerate(duet_captions):
-        f = _write_media(tmp / "tiktok" / "alice" / f"dvid_part{n:03d}.mp4",
-                         bytes([10 + n]) * 300)
-        store2.add_item(source="recorder", platform="tiktok", username="alice",
-                        identifier=f"dvid_p{n}", file_path=str(f),
-                        priority=10, group_key=gk2,
-                        caption=part_cap,
-                        content_hash=full_hash(f))
-    store2.close()
+    _add_parts(
+        db_file2, gk2,
+        [(f"dvid_part{n:03d}", part_cap) for n, part_cap in enumerate(duet_captions)],
+        "dvid", 10,
+    )
 
     ps2 = PolicyStore()
     ps2.set(BatchPolicy.SIZE_KEY, 10)
@@ -483,11 +489,103 @@ def test_split_album_seam(tmp: Path) -> None:
 
     ok(len(fake2.sent_albums) == 1 and len(fake2.sent_albums[0]) == 3,
        "all 3 labelled split parts shipped as ONE album")
-    header2 = "@alice · tiktok · live · dvid · solo #live"
+    header2 = "@alice · tiktok · live · dvid · duet: part 2 #live"
     ok(fake2.album_captions[0] == header2,
-       "labelled split album header preserves first-part solo marker with _partNNN stripped")
-    ok(fake2.album_item_captions[0] == [header2, "duet", None],
-       "split album item_captions carries header on item 0 and per-part duet/None labels")
+       "split album caption lists duet part numbers with solo dropped and _partNNN stripped")
+
+    gk_a = split_group_key("tiktok", "alice", "live12")
+    db_file_a = str(tmp / "seam23_duet12.db")
+    _add_parts(
+        db_file_a, gk_a,
+        [
+            (f"live12_part{n:03d}",
+             f"@alice · tiktok · live · live12_part{n:03d} · "
+             + ("duet" if n + 1 in {2, 5, 12} else "solo"))
+            for n in range(12)
+        ],
+        "live12", 20,
+    )
+    ps_a = PolicyStore()
+    ps_a.set(BatchPolicy.SIZE_KEY, 10)
+    fake_a = _FakeSend()
+    _drain_once(db_file_a, ps_a, fake_a, default_chat_id="-100123")
+
+    ok(len(fake_a.sent_albums) == 2
+       and len(fake_a.sent_albums[0]) == 10
+       and len(fake_a.sent_albums[1]) == 2,
+       "12-part live splits into albums of 10 then 2")
+    ok(fake_a.album_captions[0].endswith("· duet: parts 2, 5 #live"),
+       "first 10-part album lists duet parts 2 and 5")
+    ok(fake_a.album_captions[1].endswith("· duet: part 12 #live"),
+       "trailing 2-part album keeps overall part number 12")
+
+    gk_b = split_group_key("tiktok", "alice", "live11")
+    db_file_b = str(tmp / "seam23_duet11.db")
+    _add_parts(
+        db_file_b, gk_b,
+        [
+            (f"live11_part{n:03d}",
+             f"@alice · tiktok · live · live11_part{n:03d} · "
+             + ("duet" if n == 10 else "solo"))
+            for n in range(11)
+        ],
+        "live11", 40,
+    )
+    ps_b = PolicyStore()
+    ps_b.set(BatchPolicy.SIZE_KEY, 10)
+    fake_b = _FakeSend()
+    _drain_once(db_file_b, ps_b, fake_b, default_chat_id="-100123")
+
+    ok(len(fake_b.sent_albums) == 1 and len(fake_b.sent_albums[0]) == 10,
+       "11-part live ships first 10 parts as one album")
+    ok("duet" not in fake_b.album_captions[0]
+       and "solo" not in fake_b.album_captions[0],
+       "first album caption has neither duet nor solo when only part 11 is duet")
+    ok(len(fake_b.sent_singles) == 1
+       and fake_b.single_captions[0] == "@alice · tiktok · live · live11 · duet: part 11 #live",
+       "single trailing part 11 carries duet: part 11 without _part token")
+
+    gk_c = split_group_key("tiktok", "alice", "archcap")
+    db_file_c = str(tmp / "seam23_archcap.db")
+    _add_parts(
+        db_file_c, gk_c,
+        [
+            ("archcap_part000", "@alice · tiktok · live · archcap_part000 #live · duet"),
+            ("archcap_part001", "@alice · tiktok · live · archcap_part001 #live · solo"),
+        ],
+        "archcap", 60,
+    )
+    ps_c = PolicyStore()
+    ps_c.set(BatchPolicy.SIZE_KEY, 10)
+    fake_c = _FakeSend()
+    _drain_once(db_file_c, ps_c, fake_c, default_chat_id="-100123")
+
+    ok(len(fake_c.sent_albums) == 1 and len(fake_c.sent_albums[0]) == 2,
+       "archiver-style labelled parts ship as one album")
+    ok(fake_c.album_captions[0] == "@alice · tiktok · live · archcap · duet: part 1 #live",
+       "archiver-style tag-before-label caption normalizes to duet: part 1 #live")
+
+    gk_d = split_group_key("tiktok", "alice", "reconn1")
+    db_file_d = str(tmp / "seam23_reconn.db")
+    _add_parts(
+        db_file_d, gk_d,
+        [
+            ("reconn1_part000", "@alice · tiktok · live · reconn1_part000 · solo"),
+            ("reconn1_part001", "@alice · tiktok · live · reconn1_part001 · solo"),
+            ("reconn2_part000", "@alice · tiktok · live · reconn2_part000 · duet"),
+            ("reconn2_part001", "@alice · tiktok · live · reconn2_part001 · solo"),
+        ],
+        "reconn", 70,
+    )
+    ps_d = PolicyStore()
+    ps_d.set(BatchPolicy.SIZE_KEY, 10)
+    fake_d = _FakeSend()
+    _drain_once(db_file_d, ps_d, fake_d, default_chat_id="-100123")
+
+    ok(len(fake_d.sent_albums) == 1 and len(fake_d.sent_albums[0]) == 4,
+       "reconnected 2+2 segment parts ship as one album")
+    ok(fake_d.album_captions[0].endswith("· duet: part 3 #live"),
+       "duet on second segment's first part numbers sequentially as part 3")
 
 def test_video_metadata_backend_seam(tmp: Path) -> None:
     section("Seam 27: video-metadata backend (album videos must NOT ship as 1x1 images)")

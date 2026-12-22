@@ -60,7 +60,6 @@ class _FakeSend:
         self.sent_ensure_streamable: list[bool] = []
         self.single_captions: list[str] = []
         self.album_captions: list[str] = []
-        self.album_item_captions: list[list[str | None] | None] = []
         self.single_topics: list[int | None] = []
         self.album_topics: list[int | None] = []
         self.album_as_documents: list[bool] = []
@@ -74,11 +73,10 @@ class _FakeSend:
         self.single_topics.append(topic_id)
         return SendResult(ok=True)
 
-    async def send_album(self, *, peer, file_paths, caption, topic_id=None, as_documents=False, item_captions=None):
+    async def send_album(self, *, peer, file_paths, caption, topic_id=None, as_documents=False):
         from dispatcher.send import SendResult
         self.sent_albums.append(list(file_paths))
         self.album_captions.append(caption)
-        self.album_item_captions.append(item_captions)
         self.album_topics.append(topic_id)
         self.album_as_documents.append(as_documents)
         return SendResult(ok=True)

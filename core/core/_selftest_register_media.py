@@ -237,6 +237,81 @@ def _run(tmp: Path) -> None:
           "mark_duets=True passthrough: duet_labels not called")
     store3.close()
 
+    # ── 7. reconnect session: explicit group_key keeps priority 100 and
+    #       preserves A part 0, A part 1, B send/claim order. ────────────────
+    parts_a = [_make_stable_file(tmp / f"seg_a_part{i:03d}.mp4") for i in range(2)]
+    ingest.media_prep.prepare = (                             # type: ignore
+        lambda p, split_seconds=None: PrepResult(
+            outputs=parts_a, transformed=True, individual=True
+        )
+    )
+    store4 = ItemStore.open(str(tmp / "reconnect.db"))
+    seg_a = _make_stable_file(tmp / "seg_a.mp4")
+    register_media(
+        store4, seg_a, source="recorder", platform="tiktok", username="f",
+        caption_for=lambda o: f"@f · {o.stem}",
+        identifier_for=lambda o: f"recorder_{o.stem}",
+        group_key="session_1",
+        mark_duets=False,
+    )
+    ingest.media_prep.prepare = (                             # type: ignore
+        lambda p, split_seconds=None: PrepResult.passthrough(p)
+    )
+    seg_b = _make_stable_file(tmp / "seg_b.mp4")
+    register_media(
+        store4, seg_b, source="recorder", platform="tiktok", username="f",
+        caption_for=lambda o: f"@f · {o.stem}",
+        identifier_for=lambda o: f"recorder_{o.stem}",
+        group_key="session_1",
+        mark_duets=False,
+    )
+    rows4 = _rows(store4)
+    check(
+        len(rows4) == 3 and all(r["priority"] == 100 for r in rows4),
+        "reconnect: explicit group_key keeps priority 100 on all rows",
+    )
+    expected_order = [parts_a[0].name, parts_a[1].name, seg_b.name]
+    by_id = dict(
+        store4.conn.execute("SELECT id, file_path FROM items").fetchall()
+    )
+    group_ids = store4.group_item_ids("tiktok", "f", "session_1")
+    check(
+        [Path(by_id[i]).name for i in group_ids] == expected_order,
+        "reconnect: group_item_ids yields A part 0, A part 1, B",
+    )
+    claimed = store4.claim_batch()
+    check(
+        [Path(item.file_path).name for item in claimed] == expected_order,
+        "reconnect: claim_batch returns A part 0, A part 1, B",
+    )
+    store4.close()
+
+    # ── 8. mark_duets=True with all-solo (duet_labels -> []) keeps both
+    #       split rows registered with unchanged captions. ───────────────────
+    ingest.media_prep.duet_labels = lambda p: []              # type: ignore
+    parts_solo = [_make_stable_file(tmp / f"solo_part{i:03d}.mp4") for i in range(2)]
+    ingest.media_prep.prepare = (                             # type: ignore
+        lambda p, split_seconds=None: PrepResult(
+            outputs=parts_solo, transformed=True, individual=True
+        )
+    )
+    store5 = ItemStore.open(str(tmp / "duet_all_solo.db"))
+    live5 = _make_stable_file(tmp / "live5.mp4")
+    register_media(
+        store5, live5, source="recorder", platform="tiktok", username="f",
+        caption_for=lambda o: f"@f · {o.stem}",
+        identifier_for=lambda o: f"recorder_{o.stem}",
+        mark_duets=True,
+    )
+    check(
+        [r["caption"] for r in _rows(store5)] == [
+            "@f · solo_part000",
+            "@f · solo_part001",
+        ],
+        "mark_duets=True all-solo: both rows registered, captions unchanged",
+    )
+    store5.close()
+
 
 def main() -> int:
     _orig = ingest.media_prep.prepare

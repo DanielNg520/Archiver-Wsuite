@@ -150,7 +150,7 @@ class _MediaEmptySend:
                               media_empty=True)
         return SendResult(ok=True)
 
-    async def send_album(self, *, peer, file_paths, caption, topic_id=None, as_documents=False, item_captions=None):
+    async def send_album(self, *, peer, file_paths, caption, topic_id=None, as_documents=False):
         from dispatcher.send import SendResult
         self.album_attempts += 1
         return SendResult(ok=False, error="MediaEmptyError: rejected",
@@ -237,7 +237,7 @@ class _AlwaysFailSend:
         self.calls += 1
         return SendResult(ok=False, error="network down")
 
-    async def send_album(self, *, peer, file_paths, caption, topic_id=None, as_documents=False, item_captions=None):
+    async def send_album(self, *, peer, file_paths, caption, topic_id=None, as_documents=False):
         from dispatcher.send import SendResult
         self.calls += 1
         return SendResult(ok=False, error="network down")
@@ -382,9 +382,9 @@ class _FlakySend(_FakeSend):
             ensure_streamable=ensure_streamable, filetype_tag=filetype_tag,
             topic_id=topic_id)
 
-    async def send_album(self, *, peer, file_paths, caption, topic_id=None, as_documents=False, item_captions=None):
+    async def send_album(self, *, peer, file_paths, caption, topic_id=None, as_documents=False):
         return self._maybe_fail() or await super().send_album(
-            peer=peer, file_paths=file_paths, caption=caption, topic_id=topic_id, item_captions=item_captions)
+            peer=peer, file_paths=file_paths, caption=caption, topic_id=topic_id)
 
 def test_in_batch_dedup_integrity_seam(tmp: Path) -> None:
     section("Seam 15: in-batch dup survives a failed twin send")

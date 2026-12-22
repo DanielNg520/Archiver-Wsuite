@@ -3,21 +3,15 @@
 Single agent doc for this repo. Read first. Traps: `CLAUDE.md`. Architecture: `README.md`. Code map: `DESIGN.md`.
 
 ## Findings
-- F53 [medium · 2 · 2026-12-22→2026-12-22] `drain.album_item_captions`: labels on every item make Telegram hide the album caption (verified on msgs 42313-42322; again on `ptr.k04_1797958429`).
-  - Seam: albums split at 10 items, and reconnect segments restart `_part000`; number parts across the whole `group_key`.
-  - Seam: a one-item batch uses `caption_for`; pending rows already carry ` · duet` / ` · solo`; the header inherits item 1's label.
-  - Seam: a recording rewritten as a single `_part000` keeps that token in its caption; only `album_caption_for` strips it.
 - F54 [medium · 1 · 2026-12-22→2026-12-22] Split recordings sent between 2026-12-21 10:02 and the 2026-12-22 09:00 splitter fix stutter: display times lost (verified on `_fakeoppa_1797950644`).
   - Originals are gone; rebuilding display times from H.264 frame order is untested.
-- F57 [medium · 1 · 2026-12-22→2026-12-22] `register_media`: split segments are priority-demoted inside a reconnect session album, so unsplit later segments sort first (verified by source).
-  - Fix with F53: skip `SPLIT_PART_PRIORITY_DEMOTE` when the caller passes `group_key`; add an ordering test.
-- F56 [low · 1 · 2026-12-22→2026-12-22] `reconcile_recordings` registers recorder split parts itself, without duet labels (verified by source).
-  - Fix with F53: one labelling path shared with `register_media`.
+- F58 [low · 1 · 2026-12-22→2026-12-22] `register_media`: parts get rows one by one (hash between), so the dispatcher can claim a partial split group (verified: `ptr.k04_1797966421`, 2 of 4).
+  - Effect: one live goes out as several albums; part numbers stay right. Fix idea: hash all parts first, insert them in one transaction; `reconcile` has the same loop.
 - F39 [medium · 2 · 2026-12-04→2026-12-04] `recorder record` (bot `/record`): hung hours after `InstanceLock`, before `tiktok.lock`; cause unknown (verified). Next time: `kill -USR1 <pid>`, read `~/.local/log/record/<handle>.log`.
 
 ## Commands
 
-- Tests: `python tools/setup_test_venv.py` once, then `PYTHONPATH="core:archiver:recorder:dispatcher:ops" PYTHONUTF8=1 .venv-test/bin/python3 tests/test_seams.py` (330 checks).
+- Tests: `python tools/setup_test_venv.py` once, then `PYTHONPATH="core:archiver:recorder:dispatcher:ops" PYTHONUTF8=1 .venv-test/bin/python3 tests/test_seams.py` (342 checks).
 - Trap: selftests without their own isolation (e.g. `core._selftest_media_prep`) write the live `locks_dir`; run them with `ARCHIVER_CONFIG_HOME=<tmp>`.
 - Ops selftests: `PYTHONPATH=core:ops PYTHONUTF8=1 .venv-test/bin/python3 -m ops._selftest_bot` (also `_selftest_bot_p2`, `_selftest_health`); not in `test_seams.py`.
 - Selftests: `PYTHONPATH=core:recorder PYTHONUTF8=1 .venv-test/bin/python3 -m recorder._selftest_<name>`; same pattern per package.
@@ -127,7 +121,10 @@ Single agent doc for this repo. Read first. Traps: `CLAUDE.md`. Architecture: `R
 - That check (`_has_extradata_switch`) runs only in recorder split mode; other videos with several configurations pass through as is.
 - Seam: if that rewrite fails on both splitter routes, the in-ceiling recording stays unsent on disk and retries with backoff.
 - A single-keyframe size run counts as a switch blip and merges into the group before; a genuine one-keyframe duet is indistinguishable.
-- Recorder splits: `register_media(mark_duets=True)` appends `media_prep.duet_labels` to part captions; code still sends them per album item (F53).
+- Stored captions of recorder split parts end in ` · duet` / ` · solo` (`ingest.duet_captions`, shared by `register_media` and `reconcile_recordings`); only the drain turns them into visible text.
+- Part numbers are positions in the whole `group_key` (`ItemStore.group_item_ids`), across albums and reconnect segments; an album lists only its own duet parts.
+- Trap: per-item captions make Telegram hide an album's caption; caption the first item only.
+- `register_media` demotes split parts only without an explicit `group_key`; inside a reconnect session it would reorder the album.
 - Trap: the segment muxer measures cut times from the file's first timestamp, not raw pts, hence midpoint cuts; gaps under two keyframe intervals tolerate little offset (unverified).
 - Trap: a plan of `[]` clears `duration_split`, so a file barely over `split_seconds` with one size group passes whole.
 - Parts that mix solo and duet carry one header configuration and switch in-band.
@@ -149,7 +146,8 @@ Single agent doc for this repo. Read first. Traps: `CLAUDE.md`. Architecture: `R
 - Remove X `Longdesaint` too, files included, exact name only; approved, not yet done (owner, 2026-12-22).
 - Albums get one caption, on the first item, listing duet parts, e.g. `@user · tiktok · live · duet: parts 5, 9` (owner, 2026-12-22).
 - Repair and resend the stuttering split recordings: one part as trial, the rest only if it works (owner, 2026-12-22).
-- F53, F54 and the X removal are done one by one, each in its own session (owner, 2026-12-22).
+- F54 and the X removal are done one by one, each in its own session (owner, 2026-12-22).
+- Deploying a fix does not wait for a live to end; restart the recorder mid-recording (owner, 2026-12-22).
 - Idea: do not separate solo and duet; cut at 15 min, waiting for a running duet to end (owner, 2026-12-22).
 - Not adopted: it makes stretched parts more common unless parts are re-encoded onto one canvas.
 - Ask owner: fewer parts with re-encoding, or keep the present cuts?
@@ -218,13 +216,11 @@ Single agent doc for this repo. Read first. Traps: `CLAUDE.md`. Architecture: `R
 
 ### Next: queue, one session each, in order (start here)
 - Code changes go through TriAPI dispatch; autosplitter is the sibling repo `../autosplitter`, imported in-process.
-- Next step: S2.
-  - Recorder idle before a restart: no "◉ recording" in `ops health`, no child process, no media file changed in run dirs for 3 minutes.
-  - Check that twice, 30s apart; the restart command must be conditional on the result.
+- Next step: S3.
+  - Recorder restart gate: no ffmpeg/ffprobe child of the recorder other than yt-dlp's (post-capture convert or split); a live capture may be cut, the startup sweep queues it.
+  - Dispatcher restart gate: no row `sending`. Each restart command must be conditional on its check.
   - Archiver: the X lane rarely rests; an all-lanes-resting gate did not fire in about 100 minutes. A restart cuts downloads in progress.
-- S2, F53 (with F56, F57): `drain.album_item_captions` in `dispatcher/dispatcher/drain.py` and the consumers of `core.media_prep.duet_labels`.
-  - Same dispatch: two `media_prep.py` comments still say short groups merge into "a neighbour"; it is the group before.
-- S3, F54 (after S2, so resent albums get right captions): repair trial on one part of msgs 42313-42322 (`_fakeoppa_1797950644`, parts 000-009).
+- S3, F54: repair trial on one part of msgs 42313-42322 (`_fakeoppa_1797950644`, parts 000-009).
   - Trap: parts cut by the old splitter can end in a phantom ~15s audio duration; `run_split` then falls back to the direct route and keeps several configurations.
 - S4 (before the history re-run), remove X `Longdesaint`; first check none of its rows is `sending`:
   - `archiver delete --platform x --user Longdesaint`.

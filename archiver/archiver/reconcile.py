@@ -49,6 +49,7 @@ from core import (
 )
 from dotenv import dotenv_values
 from core.hashing import full_hash
+from core.ingest import duet_captions
 from core.paths import recorder_state_dir, recording_roots
 from core.platform import paths as _osp
 from core.recorder_lock import live_recording_user as _live_recording_user
@@ -229,6 +230,7 @@ def reconcile_recordings(
                 priority=_RECORDER_PRIORITY,
                 guard=guard,
                 split_seconds=split_seconds,
+                mark_duets=True,
             ))
 
         for user_dir in sorted(p for p in entries
@@ -259,6 +261,7 @@ def reconcile_recordings(
                 priority=_RECORDER_PRIORITY,
                 guard=guard,
                 split_seconds=split_seconds,
+                mark_duets=True,
             ))
     return reports
 
@@ -310,6 +313,7 @@ def _reconcile_dir(
     priority: int = 10,
     guard: "DeletionGuard | None" = None,
     split_seconds: float | None = None,
+    mark_duets: bool = False,
 ) -> ReconcileReport:
     if not scan_dir.exists():
         return report
@@ -318,7 +322,8 @@ def _reconcile_dir(
     # seed the extractor archive with them.
     new_archive_entries: list[str] = []
 
-    def _register(out: Path, *, group_key: str | None = None) -> bool:
+    def _register(out: Path, *, group_key: str | None = None,
+                  caption: str | None = None) -> bool:
         """Register one ready-to-send file — a canonical original, or a
         media_prep output for a converted container. Returns True once the file
         is accounted for (a row was inserted, an existing row already covers it,
@@ -327,7 +332,9 @@ def _reconcile_dir(
         must be retried next pass.
 
         `group_key` (set only for split parts) makes all parts of one original
-        share an album identity, so the dispatcher ships them as one batch."""
+        share an album identity, so the dispatcher ships them as one batch.
+        `caption` is the already-resolved caption for this output (None if
+        none applies)."""
         out_str = str(out)
 
         ident = identity.resolve(out)
@@ -378,7 +385,7 @@ def _reconcile_dir(
             upload_date     = ident.upload_date,
             file_size_bytes = size,
             title           = ident.title,
-            caption         = caption_for_path(out) if caption_for_path else None,
+            caption         = caption,
             priority        = priority,
             content_hash    = digest,
             group_key       = group_key,
@@ -483,7 +490,14 @@ def _reconcile_dir(
         # album rather than sending each part as its own message.
         split_gk = (split_group_key(report.platform, username, f.stem)
                     if prep.individual else None)
-        accounted = sum(1 for out in targets if _register(out, group_key=split_gk))
+        captions = [caption_for_path(out) if caption_for_path else None
+                    for out in targets]
+        if mark_duets:
+            captions = duet_captions(prep, captions)
+        accounted = sum(
+            1 for out, cap in zip(targets, captions)
+            if _register(out, group_key=split_gk, caption=cap)
+        )
 
         # Retire the replaced original only once every output is accounted for,
         # so a partial-registration failure keeps the source bytes on disk.

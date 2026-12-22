@@ -24,6 +24,7 @@ import logging
 import re
 import sqlite3
 import time
+from collections.abc import Sequence
 from pathlib import Path
 
 from core import (
@@ -158,11 +159,13 @@ def orphaned_caption(batch: list[Item]) -> str:
     return "\n".join([sub] + stems)
 
 
-def caption_for(item: Item) -> str:
+def caption_for(item: Item, duet_parts: Sequence[int] = ()) -> str:
     """Producer-set caption wins; else the default single-file format
     (identical to what the archiver used to store at enqueue time)."""
     if item.source == ORPHANED_SOURCE:
         return orphaned_caption([item])
+    if is_split_group(item.group_key) and item.caption:
+        return _split_caption(item, duet_parts)
     if item.caption:
         caption = item.caption
     elif item.identifier and not item.identifier.startswith(("manual_", "recorder_")):
@@ -182,7 +185,32 @@ def _strip_part_suffix(text: str) -> str:
     return _PART_SUFFIX_RE.sub("", text)
 
 
-def album_caption_for(batch: list[Item]) -> str:
+def _duet_label(caption: str | None) -> str | None:
+    if not caption:
+        return None
+    _, sep, tail = caption.rpartition(" · ")
+    return tail if sep and tail in media_prep.DUET_LABELS else None
+
+
+def _split_caption(item: Item, duet_parts: Sequence[int]) -> str:
+    """Shared split-group text: `_partNNN` and trailing duet/solo label
+    removed, duet part numbers inserted before any `#live` tag."""
+    stored = item.caption or ""
+    label = _duet_label(stored)
+    body = stored.rpartition(" · ")[0] if label else stored
+    caption = _strip_part_suffix(body)
+    if duet_parts:
+        marker = (f"duet: part {duet_parts[0]}" if len(duet_parts) == 1
+                  else f"duet: parts {', '.join(str(n) for n in duet_parts)}")
+        stripped = caption.rstrip()
+        if stripped.endswith(" #live"):
+            caption = f"{stripped[:-len(' #live')]} · {marker} #live"
+        else:
+            caption = f"{stripped} · {marker}"
+    return with_live_tag(caption) if is_tiktok_live(item) else caption
+
+
+def album_caption_for(batch: list[Item], duet_parts: Sequence[int] = ()) -> str:
     """A1 album header. Telegram shows a caption only on the album's first
     item, so per-file captions can't all be displayed; we use a single
     header describing the group, matching the old uploader's behavior:
@@ -196,8 +224,7 @@ def album_caption_for(batch: list[Item]) -> str:
         # list of raw part filenames. Falls back to the (de-parted) part stem
         # when a producer set no caption.
         if head.caption:
-            caption = _strip_part_suffix(head.caption)
-            return with_live_tag(caption) if is_tiktok_live(head) else caption
+            return _split_caption(head, duet_parts)
         return _strip_part_suffix(media_prep.clean_upload_stem(head.file_path))
     if head.source == ORPHANED_SOURCE:
         return orphaned_caption(batch)
@@ -209,22 +236,19 @@ def album_caption_for(batch: list[Item]) -> str:
     return with_live_tag(caption) if is_tiktok_live(head) else caption
 
 
-def _duet_label(caption: str | None) -> str | None:
-    if not caption:
-        return None
-    _, sep, tail = caption.rpartition(" · ")
-    return tail if sep and tail in media_prep.DUET_LABELS else None
-
-
-def album_item_captions(batch: list[Item], header: str | None) -> list[str | None] | None:
-    """Per-item captions for a split album whose parts carry duet/solo labels;
-    the header stays on the first item (it already ends with that item's label)."""
-    if not is_split_group(batch[0].group_key):
-        return None
-    labels = [_duet_label(it.caption) for it in batch]
-    if not any(labels):
-        return None
-    return [header, *labels[1:]]
+def _duet_part_numbers(store: QueueStore, batch: list[Item]) -> dict[int, int]:
+    """item id → 1-based part number for the batch's duet-labelled items.
+    Positions come from the whole group because a live can span several albums
+    of 10 and reconnect segments restart `_part000`."""
+    head = batch[0]
+    if not is_split_group(head.group_key):
+        return {}
+    if not any(_duet_label(it.caption) == "duet" for it in batch):
+        return {}
+    ids = store.group_item_ids(head.platform, head.username, head.group_key)
+    position = {item_id: n for n, item_id in enumerate(ids, start=1)}
+    return {it.id: position[it.id] for it in batch
+            if _duet_label(it.caption) == "duet" and it.id in position}
 
 
 def _suppress_duplicate(store: QueueStore, guard: DeletionGuard,
@@ -303,6 +327,7 @@ async def recover_media_empty(
     Turns 'lose all 10' into 'deliver the 9, isolate the 1'. Returns
     (delivered, quarantined). Extracted for direct testing (Seam 11)."""
     delivered = quarantined = 0
+    duet_numbers = _duet_part_numbers(store, present)
     for it in present:
         # A chat_id-folder DOCUMENT (.mkv/.gif) is deliberately kept as a
         # downloadable original — never re-encode it into a streaming video on
@@ -311,9 +336,10 @@ async def recover_media_empty(
         # (VP9 → H.264) is re-encoded and delivered.
         keep_as_document = (it.source == ORPHANED_SOURCE
                             and orphaned_kind(it.file_path) == "document")
+        own = (duet_numbers[it.id],) if it.id in duet_numbers else ()
         r = await send_strategy.send(
             peer=peer, file_path=it.file_path,
-            caption=config.sanitizer.sanitize(caption_for(it)),
+            caption=config.sanitizer.sanitize(caption_for(it, own)),
             ensure_streamable=not keep_as_document,
             filetype_tag=it.source == ORPHANED_SOURCE,
             topic_id=topic_id,
@@ -541,6 +567,8 @@ async def drain_forever(
                       len(present) + len(batch_dupes), exc)
             continue
 
+        duet_numbers = _duet_part_numbers(store, present)
+        parts = sorted(duet_numbers.values())
         if len(present) == 1:
             # single send (gif/other bucket, or a group that filtered to one)
             it = present[0]
@@ -550,7 +578,7 @@ async def drain_forever(
                       it.id, it.source, it.priority, it.attempts, it.file_path)
             result = await send_strategy.send(
                 peer=peer, file_path=it.file_path,
-                caption=config.sanitizer.sanitize(caption_for(it)),
+                caption=config.sanitizer.sanitize(caption_for(it, parts)),
                 ensure_streamable=it.source not in _PREPPED_AT_INGEST_SOURCES,
                 filetype_tag=it.source == ORPHANED_SOURCE,
                 topic_id=topic_id,
@@ -567,12 +595,11 @@ async def drain_forever(
             log.debug("drain: album src=%s prio=%d docs=%s ids=%s",
                       head.source, head.priority, as_docs,
                       [it.id for it in present])
-            header = config.sanitizer.sanitize(album_caption_for(present))
+            header = config.sanitizer.sanitize(album_caption_for(present, parts))
             result = await send_strategy.send_album(
                 peer=peer,
                 file_paths=[it.file_path for it in present],
                 caption=header,
-                item_captions=album_item_captions(present, header),
                 topic_id=topic_id,
                 as_documents=as_docs,
             )

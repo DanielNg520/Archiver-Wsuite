@@ -221,6 +221,29 @@ class PreparedResult:
         return bool(self.outcomes) and all(o in _ACCOUNTED for o in self.outcomes)
 
 
+def duet_captions(prep: media_prep.PrepResult,
+                  captions: list[str | None]) -> list[str | None]:
+    """Append ` · duet`/` · solo` to each caption for split output.
+
+    Shared with archiver's reconcile, which labels duet parts the same way."""
+    if not prep.individual:
+        return captions
+    labels = media_prep.duet_labels(prep.outputs)
+    if not labels:
+        return captions
+    out: list[str | None] = []
+    for cap, label in zip(captions, labels):
+        if cap and label:
+            out.append(f"{cap} · {label}")
+        elif cap:
+            out.append(cap)
+        elif label:
+            out.append(label)
+        else:
+            out.append(cap)
+    return out
+
+
 def register_media(
     store:    ProducerStore,
     path:     Path,
@@ -267,7 +290,7 @@ def register_media(
     output is accounted for — the caller owns the delete policy / safebrake; it
     is skipped if any output failed to register, so source bytes are never lost.
     When `mark_duets` is True and prep split the file, each part's caption
-    gets ` · duet` or ` · solo` appended (via `media_prep.duet_labels`); an
+    gets ` · duet` or ` · solo` appended (via `duet_captions`); an
     unknown part keeps its caption.
 
     Never raises for an expected condition — a prep or register failure is
@@ -315,17 +338,21 @@ def register_media(
     # Demote a split original's parts so they queue behind every normal file of
     # the same folder (see SPLIT_PART_PRIORITY_DEMOTE). prep.individual is set
     # ONLY for split output, so a plain convert/passthrough keeps its priority.
+    # Skipped when the caller supplied an explicit group_key: demoting parts of
+    # one reconnect segment would sort them after a later unsplit segment of the
+    # same album.
     part_priority = (priority + SPLIT_PART_PRIORITY_DEMOTE
-                     if prep.individual else priority)
+                     if prep.individual and group_key is None else priority)
 
-    labels = media_prep.duet_labels(prep.outputs) if mark_duets and prep.individual else []
-    outcomes: list[IngestOutcome] = []
-    for i, out in enumerate(prep.outputs):
-        ident = identifier_for(out) if identifier_for else None
+    part_captions: list[str | None] = []
+    for out in prep.outputs:
         cap = caption_for(out) if caption_for else None
-        part_caption = cap if cap is not None else caption
-        if labels and labels[i]:
-            part_caption = f"{part_caption} · {labels[i]}" if part_caption else labels[i]
+        part_captions.append(cap if cap is not None else caption)
+    if mark_duets:
+        part_captions = duet_captions(prep, part_captions)
+    outcomes: list[IngestOutcome] = []
+    for out, part_caption in zip(prep.outputs, part_captions):
+        ident = identifier_for(out) if identifier_for else None
         res = register_file(
             store, out,
             source     = source,

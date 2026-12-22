@@ -611,7 +611,7 @@ def _cleanup_split_debris(src: Path, keep: frozenset[Path] = frozenset()) -> Non
 
 _KEYFRAME_SCAN_TIMEOUT_S = 600  # ffprobe keyframe scan timeout; a 4 h file scans in ~10 s
 _KEYFRAME_JUMP_S = 30.0  # a keyframe this much later than the previous one starts a new group
-_MIN_GROUP_S = 30.0  # shorter size groups merge into a neighbour
+_MIN_GROUP_S = 30.0  # shorter size groups merge into the group before them
 _MIN_TAIL_FRACTION = 0.05  # no duration cut closer than step_s * this to a group's end
 
 
@@ -778,7 +778,7 @@ def _cut_times(groups: list[_SizeGroup], step_s: float) -> list[float]:
 def _plan_cuts(src: Path, size: int, duration: float,
                split_seconds: float | None, ceiling: int) -> list[float] | None:
     """Cut plan for a recording: size/switch groups plus periodic cuts inside
-    them. Short groups merge into a neighbour; split_seconds None/<=0 does a
+    them. Short groups merge into the group before them; split_seconds None/<=0 does a
     size-only split. Returns None when the keyframe scan fails (caller keeps
     the old duration-split decision). In recorder split mode, a file within
     ceiling that needs no cut but changes extradata midway gets one cut past

@@ -197,7 +197,6 @@ class SendStrategy(abc.ABC):
         caption: str | None,
         topic_id: int | None = None,
         as_documents: bool = False,
-        item_captions: list[str | None] | None = None,
     ) -> SendResult: ...
 
 
@@ -802,7 +801,6 @@ class TelethonSendStrategy(SendStrategy):
         caption: str | None,
         topic_id: int | None = None,
         as_documents: bool = False,
-        item_captions: list[str | None] | None = None,
     ) -> SendResult:
         """Send up to 10 files as ONE Telegram album (SendMultiMedia).
 
@@ -823,20 +821,13 @@ class TelethonSendStrategy(SendStrategy):
         A1 caption semantics: Telegram shows the caption only on the album's
         first item, so we pass [caption, None, None, ...]. Caller is
         responsible for pre-filtering missing files (drain does this so it
-        can mark the missing ones failed individually). `item_captions` (one
-        per file) overrides that, for split albums whose parts carry a
-        duet/solo label.
+        can mark the missing ones failed individually).
         """
         self._active_client = await self._client_for(peer)
         if not file_paths:
             return SendResult(ok=False, error="send_album: empty file list")
 
-        # per-item captions when provided; otherwise caption on first item only.
-        captions: list[str | None] = (
-            list(item_captions)
-            if item_captions is not None
-            else [caption] + [None] * (len(file_paths) - 1)
-        )
+        captions: list[str | None] = [caption] + [None] * (len(file_paths) - 1)
 
         # A grouped document send (chat_id-folder .mkv/.gif originals).
         if as_documents:
