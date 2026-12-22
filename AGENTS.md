@@ -3,6 +3,7 @@
 Single agent doc for this repo. Read first. Traps: `CLAUDE.md`. Architecture: `README.md`. Code map: `DESIGN.md`.
 
 ## Findings
+- F43 [medium · 1 · 2026-12-21→2026-12-21] `core/media_prep.py` `_has_bars`: all-black frames give negative cropdetect h, counted barred, so dark solo labels duet (verified). Fix: skip h<=0.
 - F39 [medium · 2 · 2026-12-04→2026-12-04] `recorder record` (bot `/record`): hung hours after `InstanceLock`, before `tiktok.lock`; cause unknown (verified). Next time: `kill -USR1 <pid>`, read `~/.local/log/record/<handle>.log`.
 
 ## Commands
@@ -101,6 +102,10 @@ Single agent doc for this repo. Read first. Traps: `CLAUDE.md`. Architecture: `R
 - Single silent videos stay Telegram GIFs; only album items get `nosound_video=True` (owner, 2026-12-11).
 - Duet cut plan: a trailing post-jump scrap stays its own part, even with fewer streams (owner, 2026-12-21).
 - Duet cut plan: duet/solo groups shorter than ~30s merge into a neighbour (owner, 2026-12-21).
+- Duet/solo is decided per part by solid top/bottom bars outside the stream (cropdetect), not encoded width (owner, 2026-12-21).
+- Markers go on every part of a live containing a duet part; all-solo lives stay unmarked (owner, 2026-12-21).
+- Measured: ptr.k04 duet parts are 720x1280 with picture 720x652 at y=314; solo 640x1280 has no bars.
+- Duet/solo marker is plain caption text ` · duet` / ` · solo`, no hashtag (owner, 2026-12-21).
 - No `fast_upload` sender pool: setup is about 1.4s per file over 10 MiB, about 29 min/month, not worth it (owner, 2026-12-11).
 
 - Recorder falls back to `~/.recorder/<user>/` when StoragEDGE is absent (owner, 2026-10-09).
@@ -156,9 +161,13 @@ Single agent doc for this repo. Read first. Traps: `CLAUDE.md`. Architecture: `R
 ## Carryover
 
 ### Duet/solo cut plan
-- Watch: ptr.k04_1797449127 (11 parts) and ptr.k04_1797268852 (27 parts) queued 2026-12-21; `_part010` of 1797449127 is 0.2s video-only.
-- Step 2: duet/solo caption marking via ingest `caption_for` plus per-item album captions in dispatcher `send.py`.
-- Ask owner: delete `/run/media/dyne/StoragEDGE/.duettest/` (~2 GB test copies, `o2`, `o3`) once those uploads are confirmed?
+- Step 2 in progress; prompts in TriAPI `rebuild/tasks/archiver_duet_marker/`. `media_prep.duet_labels(parts)` exists (cropdetect bars), verified on real parts.
+- Next: `_selftest_media_prep` case for `duet_labels` (ffmpeg `pad` makes barred fixture).
+- Next: `register_media(..., mark_duets=False)`; split output with flag appends ` · <label>` per part; recorder `enqueue.py` (tiktok) and `startup_sweep.py` pass it.
+- Next: per-item album captions: `send_album` gains `item_captions`; `drain.album_caption_for` path fills them when split items carry markers; update ABC, 4 seam fakes, seam 33.
+- Before wiring `duet_labels`: one `None` part drops all labels, and worst case is 3x60s per part with no total budget (suspected).
+- Seam: Telegram reports 640x1280 for 720x1280 duet parts (server attribute); unverified whether playback is affected.
+- Real sample parts: `/tmp/claude-1000/s/935031965730/scratchpad/dl/` (002 solo, 003/007 duet); re-download msg 42266/42267/42271 if cleared.
 
 - **Watch:** fast-album `media rejected by destination (album` should drop near zero (was 19/21 for albums with silent videos); residual rejections still retry natively.
 
@@ -170,7 +179,7 @@ Single agent doc for this repo. Read first. Traps: `CLAUDE.md`. Architecture: `R
 - **Seam:** In `single` mode with `ARCHIVER_MAX_CONCURRENT_PLATFORMS>0`, quiet sleep holds the platform semaphore (default 0 and `lanes` unaffected).
 - **Seam:** `maybe_refresh_instagram_cookies` runs each Instagram lane tick (hourly), rolling `should_refresh_cookies` more often in the 12-48h window (skipped in hybrid mode, live default).
 
-Last audit: 2026-12-21 wrap-up (audited through `9c4bed3` plus duet cut-plan work; 3 new findings).
+Last audit: 2026-12-21 wrap-up (audited through `bf26191` plus uncommitted `duet_labels`; 1 new finding).
 
 - Telethon-internal auto-reconnect re-sends the pending ping, so only the manual `_force_reconnect` path needed the `_ping` reset (source read, Telethon 1.45).
 - 2026-11-28 07:01 failure, reconnect, successful retry is the healthy order.

@@ -783,6 +783,74 @@ def _plan_cuts(src: Path, size: int, duration: float,
     return cuts
 
 
+_SAMPLE_POSITIONS = (0.25, 0.5, 0.75)  # fractions of duration
+_SAMPLE_FRAMES    = 20                 # frames decoded per sample
+_BAR_HEIGHT_FRAC  = 0.9                # content height <= this * frame height → barred
+_SAMPLE_TIMEOUT_S = 60.0
+
+
+def _has_bars(path: Path) -> bool | None:
+    """True/False for dark letterbox bars, or None when undeterminable."""
+    info = ffprobe.probe_json(
+        path, show_entries="stream=height", select_streams="v:0",
+        timeout=_PROBE_TIMEOUT_S)
+    try:
+        frame_h = int(info["streams"][0]["height"])
+    except (TypeError, KeyError, IndexError, ValueError):
+        return None
+    probe = _probe(path)
+    duration = probe.duration if probe else 0.0
+    if frame_h <= 0 or duration <= 0:
+        return None
+    parsed: list[int] = []
+    for pos in _SAMPLE_POSITIONS:
+        cmd = [
+            "ffmpeg", "-v", "info", "-nostdin",
+            "-ss", f"{duration * pos:.3f}", "-i", str(path),
+            "-frames:v", str(_SAMPLE_FRAMES),
+            "-vf", "cropdetect=limit=24:round=2:reset=0",
+            "-f", "null", "-",
+        ]
+        ok, stderr = ffmpeg.run_ffmpeg_with_stderr(
+            cmd, what="cropdetect", timeout=_SAMPLE_TIMEOUT_S)
+        if not ok:
+            continue
+        last_h: int | None = None
+        for line in stderr.splitlines():
+            idx = line.find("crop=")
+            if idx < 0:
+                continue
+            parts = line[idx + 5:].split(":", 2)
+            if len(parts) < 2:
+                continue
+            try:
+                last_h = int(parts[1])
+            except ValueError:
+                continue
+        if last_h is not None:
+            parsed.append(last_h)
+    if not parsed:
+        return None
+    threshold = _BAR_HEIGHT_FRAC * frame_h
+    barred = sum(1 for h in parsed if h <= threshold)
+    return barred * 2 > len(parsed)
+
+
+def duet_labels(parts: list[Path]) -> list[str]:
+    """Label each part "duet" (dark bars) or "solo"; [] if none barred/unknown."""
+    labels: list[str] = []
+    for part in parts:
+        verdict = _has_bars(part)
+        if verdict is None:
+            log.warning("media_prep: could not determine bar state for %s",
+                        part.name)
+            return []
+        labels.append("duet" if verdict else "solo")
+    if "duet" not in labels:
+        return []
+    return labels
+
+
 def _split(src: Path, chunk_bytes: int | None = None,
            cut_times: list[float] | None = None) -> list[Path] | None:
     """Split `src` into <=chunk-size parts beside it via AutoSplitter. Returns
