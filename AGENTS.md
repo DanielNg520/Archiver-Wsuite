@@ -208,9 +208,7 @@ Single agent doc for this repo. Read first. Traps: `CLAUDE.md`. Architecture: `R
 
 ### Next: queue, one session each, in order (start here)
 - Code changes go through TriAPI dispatch; autosplitter is the sibling repo `../autosplitter`, imported in-process.
-- First: archiver (pid 1761739, started 2026-12-21 21:30) still runs without commit d904e19 (F49-F51).
-- Check `systemctl --user show com.duy.archiver -p ActiveEnterTimestamp`; if before 2026-12-22 08:28 PST, restart when `ops health` shows no lane scanning.
-- Recorder (started 2026-12-22 08:49) predates the 09:00 splitter fix; no split logged since. Restart it too when nothing records.
+- Recorder (started 2026-12-22 08:49) predates the 09:00 splitter fix; no split logged since. Restart it when nothing records.
 - S1, F52: in `split_video`, round-trip each MP4 part through MPEG-TS. Commands that worked:
   - `ffmpeg -i part.mp4 -map 0 -c copy -muxdelay 0 -muxpreload 0 -f mpegts part.ts`
   - `ffmpeg -i part.ts -map 0 -c copy -bsf:a aac_adtstoasc -movflags +faststart -use_editlist 0 out.mp4`
