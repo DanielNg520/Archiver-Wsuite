@@ -3,9 +3,6 @@
 Single agent doc for this repo. Read first. Traps: `CLAUDE.md`. Architecture: `README.md`. Code map: `DESIGN.md`.
 
 ## Findings
-- F54 [medium · 1 · 2026-12-22→2026-12-22] Split recordings sent between 2026-12-21 10:02 and the 2026-12-22 09:00 splitter fix stutter: display times lost (verified on `_fakeoppa_1797950644`).
-  - Damaged: 57 parts, msgs 42264-42322 (7 recordings); splits before and after are healthy.
-  - Repair, no re-encode: k-th displayed frame's time = decode time 2 packets later; frame order from H.264 picture order counts.
 - F39 [medium · 2 · 2026-12-04→2026-12-04] `recorder record` (bot `/record`): hung hours after `InstanceLock`, before `tiktok.lock`; cause unknown (verified). Next time: `kill -USR1 <pid>`, read `~/.local/log/record/<handle>.log`.
 
 ## Commands
@@ -133,7 +130,8 @@ Single agent doc for this repo. Read first. Traps: `CLAUDE.md`. Architecture: `R
 - A mixed part declares its first frames' size, so a short group merged into the one before distorts only itself; hence no forward merge.
 - Seam: a periodic cut landing inside a merged short group opens a part with it and distorts that part.
 - Alternating short groups can merge into a long mixed part.
-- Trap: ptr.k04 parts from `1797449127` lost their display times (F54 damage); never use them as playback samples.
+- Lost display times (pts equal dts) are repairable without re-encoding: k-th displayed frame's time = decode time 2 packets later, order from H.264 picture order counts.
+- A part whose header lists the wrong width decodes to black garbage; correcting the SPS, `avc1` and `tkhd` width in the header restores it.
 - Trap: ffmpeg's concat demuxer does not reproduce several decoder configurations; append FLV bytes past the 13-byte header, both clips written with `-flvflags no_duration_filesize`.
 - Seam: an old splitter without `cut_times` raises TypeError; `_split_in_process` treats it as a split failure and records backoff.
 
@@ -146,9 +144,7 @@ Single agent doc for this repo. Read first. Traps: `CLAUDE.md`. Architecture: `R
 - TikTok `longdesaint88890703` removed from the suite, files included (owner, 2026-12-22).
 - Remove X `Longdesaint` too, files included, exact name only; approved, not yet done (owner, 2026-12-22).
 - Albums get one caption, on the first item, listing duet parts, e.g. `@user · tiktok · live · duet: parts 5, 9` (owner, 2026-12-22).
-- Repair and resend all stuttering split recordings; the trial part (msg 42343) plays right on the owner's phone (owner, 2026-12-22).
-- Delete the 57 stuttering messages and trial msg 42343 once their repaired albums are confirmed on Telegram (owner, 2026-12-22).
-- F54 and the X removal are done one by one, each in its own session (owner, 2026-12-22).
+- The X removal gets its own session (owner, 2026-12-22).
 - Deploying a fix does not wait for a live to end; restart the recorder mid-recording (owner, 2026-12-22).
 - Keep the current cuts: solo and duet stay in separate parts, no re-encoding onto one canvas (owner, 2026-12-22).
 - Single silent videos stay Telegram GIFs; only album items get `nosound_video=True` (owner, 2026-12-11).
@@ -216,11 +212,10 @@ Single agent doc for this repo. Read first. Traps: `CLAUDE.md`. Architecture: `R
 
 ### Next: queue, one session each, in order (start here)
 - Code changes go through TriAPI dispatch; autosplitter is the sibling repo `../autosplitter`, imported in-process.
-- Next step: S3.
+- Next step: S4.
   - Recorder restart gate: no ffmpeg/ffprobe child of the recorder other than yt-dlp's (post-capture convert or split); a live capture may be cut, the startup sweep queues it.
   - Dispatcher restart gate: no row `sending`. Each restart command must be conditional on its check.
   - Archiver: the X lane rarely rests; an all-lanes-resting gate did not fire in about 100 minutes. A restart cuts downloads in progress.
-- S3, F54: repair trial on one part of msgs 42313-42322 (`_fakeoppa_1797950644`, parts 000-009).
   - Trap: parts cut by the old splitter can end in a phantom ~15s audio duration; `run_split` then falls back to the direct route and keeps several configurations.
 - S4 (before the history re-run), remove X `Longdesaint`; first check none of its rows is `sending`:
   - `archiver delete --platform x --user Longdesaint`.
@@ -233,7 +228,7 @@ Single agent doc for this repo. Read first. Traps: `CLAUDE.md`. Architecture: `R
 - Left: owner Wi-Fi, history re-run (after S4), cleanup. Delete the file when all are done (owner, 2026-12-21).
 
 ### Duet/solo markers
-- Real sample parts: msgs 42266 (solo), 42267/42271 (duet) of ptr.k04; re-download to re-test `duet_labels`.
+- Real sample parts: msgs 42349 (solo), 42350/42354 (duet) of ptr.k04; re-download to re-test `duet_labels`.
 
 - **Watch:** fast-album `media rejected by destination (album` should drop near zero (was 19/21 for albums with silent videos); residual rejections still retry natively.
 
