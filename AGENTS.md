@@ -4,6 +4,9 @@ Single agent doc for this repo. Read first. Traps: `CLAUDE.md`. Architecture: `R
 
 ## Findings
 - F39 [medium · 2 · 2026-12-04→2026-12-04] `recorder record` (bot `/record`): hung hours after `InstanceLock`, before `tiktok.lock`; cause unknown (verified). Next time: `kill -USR1 <pid>`, read `~/.local/log/record/<handle>.log`.
+- F59 [medium · 1 · 2026-12-22→2026-12-22] `recorder/state.py` `_remux_for_telegram`: `.flv` remuxes into a visible `.mp4`; a stop mid-remux leaves both (verified, live).
+  - Startup sweep registers both; only identical bytes dedup. A shortened twin queues twice, into one album when split (verified, temp-dir run).
+  - Unverified: whether a real stop leaves a shortened twin. Fix: always remux to the hidden temp, rename onto `.mp4`, then unlink the source.
 
 ## Commands
 
@@ -82,6 +85,7 @@ Single agent doc for this repo. Read first. Traps: `CLAUDE.md`. Architecture: `R
 - Recorder `wait()` exit codes: -1 clean stop, -2 dead stream (zero bytes), -3 stall guard (`stall_timeout_s`, default 300); all three end the reconnect loop.
 - Recorder discards segments under `RECORDER_MIN_SEGMENT_BYTES` (default 1MB) before remux; logs `discarded_stub`.
 - Media writers publish atomically (convert stages hidden `.<name>` via `.tgtmp`, rename reveals; split parts hidden until published; send-time temp dotfile); sweep dotfile/extension filters plus Seams 6/7 keep debris out.
+- Exception to atomic publishing: the recorder `.flv` remux (F59).
 - `recorder record --user X` reloads the service on every exit path; `--no-reload` only when the caller reloads itself.
 - `ops unload recorder` also SIGTERMs a manual `recorder record` (`health.foreground_pid`), touching `recorder_suppress_reload_flag` so it skips its reload.
 - `recorder record` stops the service with `ops unload recorder --keep-enabled`, so a reboot mid-recording brings it back; plain `ops unload` still disables.
@@ -123,7 +127,8 @@ Single agent doc for this repo. Read first. Traps: `CLAUDE.md`. Architecture: `R
 - Part numbers are positions in the whole `group_key` (`ItemStore.group_item_ids`), across albums and reconnect segments; an album lists only its own duet parts.
 - Trap: per-item captions make Telegram hide an album's caption; caption the first item only.
 - `register_media` demotes split parts only without an explicit `group_key`; inside a reconnect session it would reorder the album.
-- Trap: the segment muxer measures cut times from the file's first timestamp, not raw pts, hence midpoint cuts; gaps under two keyframe intervals tolerate little offset (unverified).
+- Trap: the segment muxer measures cut times from the file's first timestamp, not raw pts, hence midpoint cuts.
+- Seam: `_settle_cut` compares raw pts, so `start_time` > 0 can misjudge a periodic cut's opening size; recorder remuxes start at 0.
 - Trap: a plan of `[]` clears `duration_split`, so a file barely over `split_seconds` with one size group passes whole.
 - Parts that mix solo and duet carry one header configuration and switch in-band.
 - Telegram draws a mixed part at one size, so solo after duet looks stretched, with one listed configuration or several (owner's phone, trials C and F, 2026-12-22).
@@ -210,7 +215,7 @@ Single agent doc for this repo. Read first. Traps: `CLAUDE.md`. Architecture: `R
 ## Carryover
 
 ### Next (start here)
-- The code queue is empty; next is the recording-loss plan below, which waits on the owner's Wi-Fi.
+- Code queue: F59. Then the recording-loss plan below, which waits on the owner's Wi-Fi.
 - Autosplitter is the sibling repo `../autosplitter`, imported in-process.
 - Restart gates and splitter trap:
   - Recorder restart gate: no ffmpeg/ffprobe child of the recorder other than yt-dlp's (post-capture convert or split); a live capture may be cut, the startup sweep queues it.
@@ -234,7 +239,7 @@ Single agent doc for this repo. Read first. Traps: `CLAUDE.md`. Architecture: `R
 - **Seam:** In `single` mode with `ARCHIVER_MAX_CONCURRENT_PLATFORMS>0`, quiet sleep holds the platform semaphore (default 0 and `lanes` unaffected).
 - **Seam:** `maybe_refresh_instagram_cookies` runs each Instagram lane tick (hourly), rolling `should_refresh_cookies` more often in the 12-48h window (skipped in hybrid mode, live default).
 
-Last audit: 2026-12-22 wrap-up (audited through `aacff1f`; 1 new finding).
+Last audit: 2026-12-22 wrap-up (audited through `4bd34ee`; 1 new finding).
 
 - Telethon-internal auto-reconnect re-sends the pending ping, so only the manual `_force_reconnect` path needed the `_ping` reset (source read, Telethon 1.45).
 - 2026-11-28 07:01 failure, reconnect, successful retry is the healthy order.
