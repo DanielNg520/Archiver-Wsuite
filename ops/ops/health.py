@@ -15,6 +15,7 @@ not used for liveness because they go stale on hard kills.
 from __future__ import annotations
 
 import functools
+import json
 import os
 import re
 import shutil
@@ -42,6 +43,7 @@ from core import heartbeat as _heartbeat
 from core import paths as _paths
 from core.platform import service as _service
 from core.platform import process as _process
+from core.store import RECORDER_MISSING_KEY, RECORDER_MISSING_WINDOW
 
 # Single source of truth: one DB for the whole suite. ops still imports no
 # *service* package (dispatcher/recorder/archiver) — it only borrows the
@@ -467,8 +469,9 @@ def _humanize_eta(seconds: float | None) -> str:
 def queue_health() -> dict | None:
     """Early-warning signals the counts alone don't show: how long the oldest
     pending row has waited, whether anything is wedged in 'sending', how many
-    unsent rows are invisible to the dedup guarantee (NULL content_hash), and
-    the age of the oldest pending recorder row. Read-only, one query per signal."""
+    unsent rows are invisible to the dedup guarantee (NULL content_hash),
+    the age of the oldest pending recorder row, and any missing recorder
+    files. Read-only, one query per signal."""
     conn = _connect_ro(SUITE_DB)
     if conn is None:
         return None
@@ -496,12 +499,18 @@ def queue_health() -> dict | None:
         last_sent = conn.execute(
             "SELECT MAX(sent_at) AS m FROM items WHERE status='sent'"
         ).fetchone()["m"]
+        row = conn.execute(
+            "SELECT value FROM metadata WHERE key = ?",
+            (RECORDER_MISSING_KEY,),
+        ).fetchone()
+        recorder_missing = row["value"] if row is not None else None
         return {
             "oldest_pending": oldest_pending,
             "oldest_recorder_pending": oldest_recorder_pending,
             "oldest_sending": oldest_sending,
             "null_hash": null_hash,
             "last_sent": last_sent,
+            "recorder_missing": recorder_missing,
         }
     except sqlite3.Error:
         return None
@@ -539,6 +548,44 @@ def recorder_stall_warning(qh: dict | None, now: datetime | None = None) -> str 
     else:
         waited = f"{int(age_secs // 3600)}h"
     return f"oldest recording waiting {waited}, last send {last_send_str}"
+
+
+def recorder_missing_warning(qh: dict | None, now: datetime | None = None) -> str | None:
+    """Return a warning if recordings went missing within the reporting window."""
+    if qh is None:
+        return None
+    raw = qh.get("recorder_missing")
+    if not isinstance(raw, str) or not raw:
+        return None
+    try:
+        data = json.loads(raw)
+    except (ValueError, TypeError):
+        return None
+    if not isinstance(data, dict):
+        return None
+    count = data.get("count")
+    last_file = data.get("last_file")
+    last_at = data.get("last_at")
+    if (
+        isinstance(count, bool)
+        or not isinstance(count, int)
+        or not isinstance(last_file, str)
+        or not isinstance(last_at, str)
+    ):
+        return None
+    if now is None:
+        now = datetime.now(timezone.utc)
+    try:
+        ts = last_at.replace("Z", "+00:00")
+        dt = datetime.fromisoformat(ts)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        age = now - dt
+    except (ValueError, TypeError):
+        return None
+    if age > RECORDER_MISSING_WINDOW:
+        return None
+    return f"{count} recording(s) missing before upload, last {last_file} {_humanize_age(last_at)}"
 
 
 @_memo(min_ttl=60.0)
@@ -1178,6 +1225,9 @@ def render(anim: "int | None" = None) -> str:
     srail = _c("│", _BLUE)
     if qh:
         warn: list[str] = []
+        missing_warn = recorder_missing_warning(qh)
+        if missing_warn:
+            warn.append(missing_warn)
         if qh["oldest_pending"]:
             warn.append(f"oldest pending {_humanize_age(qh['oldest_pending'])}")
         if qh["oldest_sending"]:

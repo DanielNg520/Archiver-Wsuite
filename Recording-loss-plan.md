@@ -5,7 +5,7 @@ Code is written through TriAPI; Claude plans, checks and applies. TriAPI cost pe
 
 ## Progress
 - [x] Session 1: archiver deletes recorder parts (F44)
-- [ ] Session 2: lost recordings visible in health (F45)
+- [x] Session 2: lost recordings visible in health (F45)
 - [ ] Session 3: `/record` leaves recorder off (F46)
 - [ ] Session 4: failed TikTok scans count as complete (F47)
 - [ ] Owner: Wi-Fi

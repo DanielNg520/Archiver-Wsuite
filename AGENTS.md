@@ -3,14 +3,13 @@
 Single agent doc for this repo. Read first. Traps: `CLAUDE.md`. Architecture: `README.md`. Code map: `DESIGN.md`.
 
 ## Findings
-- F45 [medium · 2 · 2026-12-07→2026-12-19] `core/core/store.py`: `delete_failed_missing` erases lost-recording rows, so `ops health` reports nothing (verified).
 - F46 [medium · 1 · 2026-12-21→2026-12-21] `recorder/recorder/cli.py`: `/record` disables the recorder unit; a reboot or kill mid-recording leaves it off (verified by source).
 - F47 [medium · 1 · 2026-12-21→2026-12-21] `archiver/archiver/platforms.py`: failed TikTok walks close the full-history gate (verified by source).
 - F39 [medium · 2 · 2026-12-04→2026-12-04] `recorder record` (bot `/record`): hung hours after `InstanceLock`, before `tiktok.lock`; cause unknown (verified). Next time: `kill -USR1 <pid>`, read `~/.local/log/record/<handle>.log`.
 
 ## Commands
 
-- Tests: `python tools/setup_test_venv.py` once, then `PYTHONPATH="core:archiver:recorder:dispatcher:ops" PYTHONUTF8=1 .venv-test/bin/python3 tests/test_seams.py` (318 checks).
+- Tests: `python tools/setup_test_venv.py` once, then `PYTHONPATH="core:archiver:recorder:dispatcher:ops" PYTHONUTF8=1 .venv-test/bin/python3 tests/test_seams.py` (330 checks).
 - Trap: selftests without their own isolation (e.g. `core._selftest_media_prep`) write the live `locks_dir`; run them with `ARCHIVER_CONFIG_HOME=<tmp>`.
 - Ops selftests: `PYTHONPATH=core:ops PYTHONUTF8=1 .venv-test/bin/python3 -m ops._selftest_bot` (also `_selftest_bot_p2`, `_selftest_health`); not in `test_seams.py`.
 - Selftests: `PYTHONPATH=core:recorder PYTHONUTF8=1 .venv-test/bin/python3 -m recorder._selftest_<name>`; same pattern per package.
@@ -70,6 +69,8 @@ Single agent doc for this repo. Read first. Traps: `CLAUDE.md`. Architecture: `R
 - `recorder record` polls up to 600s to take `InstanceLock("recorder")` (`_acquire_recorder_lock`); the pid file is never waited on. A stopped manual run may still be remuxing.
 - Recorder CLI processes dump all thread stacks to stderr on `SIGUSR1` (`faulthandler`). Trap: a process started before 2026-12-04 dies on SIGUSR1.
 - Dispatcher whole-batch failures always set `retry_after` (`stall_backoff_s`, 300s); schema v5 `items.retry_after` gates `claim_next`/`claim_batch`.
+- `delete_failed_missing` tallies vanished recorder files in `metadata` key `recorder_missing`; `ops health` warns for 7 days. Cancelled rows and already-sent copies are not counted.
+- Seam: an unplugged StoragEDGE can trigger that warning although its files return on remount.
 - Dispatcher wedged on one upload with Telegram route loss: `ops restart dispatcher` is the known unstick.
 - `fast_upload` retries a part 3 times on `_RETRYABLE_ERRORS`, reconnect included; any other error restarts the whole file on the serial uploader.
 - Stale `tiktok.lock` with service down: `ops restart recorder`; if still held and its pid is dead, remove it (`ops/RUNBOOK.md`).

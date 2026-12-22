@@ -2,7 +2,7 @@
 ops._selftest_health
 ─────────────────────
 Regression coverage for `ops.health`'s pure/lightly-coupled logic:
-drain_eta_fields, _humanize_eta, queue_health, recorder_stall_warning, _same_volume, _disk_fields, _archiver_lane_rows.
+drain_eta_fields, _humanize_eta, queue_health, recorder_stall_warning, recorder_missing_warning, _same_volume, _disk_fields, _archiver_lane_rows.
 Found untested in the 2026-09-19 codebase-wide gap audit (AGENTS.md's
 "Repo audit backlog") -- this is the tool every restart/deploy go/no-go
 call in the suite runs through, and had zero coverage anywhere.
@@ -20,12 +20,14 @@ assertion, nonzero exit on first failure.
 
 from __future__ import annotations
 
+import json
 import tempfile
 import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from core import ItemStore
+from core.store import RECORDER_MISSING_KEY
 
 from . import health as h
 
@@ -151,6 +153,17 @@ def main() -> int:
         qh2 = h.queue_health()
         ok(qh2["oldest_recorder_pending"] is not None,
            "queue_health: oldest_recorder_pending set after recorder row")
+        ok(qh2["recorder_missing"] is None,
+           "queue_health: recorder_missing None before write")
+        missing_payload = json.dumps({
+            "count": 2,
+            "last_file": "clip.mp4",
+            "last_at": _iso(datetime.now(timezone.utc)),
+        })
+        db.meta_set(RECORDER_MISSING_KEY, missing_payload)
+        qh3 = h.queue_health()
+        ok(qh3 is not None and qh3["recorder_missing"] == missing_payload,
+           "queue_health: recorder_missing equals stored string")
     finally:
         db.close()
         h.SUITE_DB = real_suite_db
@@ -203,6 +216,59 @@ def main() -> int:
     ok(h.recorder_stall_warning({"oldest_recorder_pending": "not-a-date"},
            now=now) is None,
        "recorder_stall_warning: None for unparseable timestamp")
+
+    # recorder_missing_warning pure checks
+    ok(h.recorder_missing_warning(None, now=now) is None,
+       "recorder_missing_warning: None for qh=None")
+    ok(h.recorder_missing_warning({"recorder_missing": None},
+           now=now) is None,
+       "recorder_missing_warning: None for recorder_missing=None")
+    two_h_loss = json.dumps({
+        "count": 3,
+        "last_file": "a.mp4",
+        "last_at": _iso(now - timedelta(hours=2)),
+    })
+    miss_2h = h.recorder_missing_warning({"recorder_missing": two_h_loss},
+                                         now=now)
+    ok(miss_2h is not None
+       and miss_2h.startswith(
+           "3 recording(s) missing before upload, last a.mp4"),
+       "recorder_missing_warning: prefix matches for 2hr old loss")
+    near_expiry = json.dumps({
+        "count": 1,
+        "last_file": "b.mp4",
+        "last_at": _iso(now - timedelta(days=6, hours=23)),
+    })
+    ok(h.recorder_missing_warning({"recorder_missing": near_expiry},
+           now=now) is not None,
+       "recorder_missing_warning: still warns at 6d 23h")
+    expired = json.dumps({
+        "count": 1,
+        "last_file": "c.mp4",
+        "last_at": _iso(now - timedelta(days=7, hours=1)),
+    })
+    ok(h.recorder_missing_warning({"recorder_missing": expired},
+           now=now) is None,
+       "recorder_missing_warning: None at 7d 1h")
+    malformed = (
+        ("not json", "not json"),
+        ("[]", "[]"),
+        ("{}", "{}"),
+        ("string count", json.dumps({
+            "count": "3",
+            "last_file": "a.mp4",
+            "last_at": _iso(now - timedelta(hours=1)),
+        })),
+        ("unparseable last_at", json.dumps({
+            "count": 1,
+            "last_file": "a.mp4",
+            "last_at": "not-a-date",
+        })),
+    )
+    for label, raw in malformed:
+        ok(h.recorder_missing_warning({"recorder_missing": raw},
+               now=now) is None,
+           f"recorder_missing_warning: None for malformed ({label})")
 
     # ── _archiver_lane_rows ───────────────────────────────────────────
     old_color = h._USE_COLOR

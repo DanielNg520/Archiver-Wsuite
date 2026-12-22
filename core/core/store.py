@@ -24,6 +24,7 @@ CONCURRENCY:
 
 from __future__ import annotations
 
+import json
 import logging
 import sqlite3
 import time
@@ -39,6 +40,10 @@ from .files import (media_bucket, album_bucket, ORPHANED_SOURCE_NAME, ALBUM_MAX,
 log = logging.getLogger(__name__)
 
 _CLAIM_RETRIES = 5
+
+# Missing-recorder counter persisted in `metadata` for `ops health` warnings.
+RECORDER_MISSING_KEY = "recorder_missing"
+RECORDER_MISSING_WINDOW = timedelta(days=7)
 
 # SEND-ORDER CLUSTERING. The queue drains by (priority, discovered_at), which
 # alone scatters a user's media: files downloaded in a later run get a later
@@ -181,6 +186,31 @@ def _age_seconds(iso: str) -> float:
     except (ValueError, TypeError):
         return 0.0
     return (datetime.now(timezone.utc) - t).total_seconds()
+
+
+def _prior_recorder_missing(raw: str | None) -> int:
+    """Return stored missing-recorder count if valid and within window, else 0."""
+    if not raw:
+        return 0
+    try:
+        data = json.loads(raw)
+    except (ValueError, TypeError):
+        return 0
+    if not isinstance(data, dict):
+        return 0
+    count = data.get("count")
+    last_at = data.get("last_at")
+    if isinstance(count, bool) or not isinstance(count, int) or count < 0:
+        return 0
+    if not isinstance(last_at, str):
+        return 0
+    try:
+        t = datetime.strptime(last_at, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc)
+    except ValueError:
+        return 0
+    if datetime.now(timezone.utc) - t > RECORDER_MISSING_WINDOW:
+        return 0
+    return count
 
 
 class ItemStore:
@@ -961,21 +991,55 @@ class ItemStore:
         is the correct behavior. A blank/NULL file_path is treated as missing.
 
         stat() per failed row, in Python rather than SQL (SQLite can't see the
-        filesystem); 'failed' is a small, inert set so this stays cheap."""
+        filesystem); 'failed' is a small, inert set so this stays cheap.
+
+        Uncancelled recorder rows without a sent twin are also tallied in
+        metadata (`RECORDER_MISSING_KEY`) within `RECORDER_MISSING_WINDOW`."""
         from pathlib import Path as _Path
 
         rows = self.conn.execute(
-            "SELECT id, file_path FROM items WHERE status='failed'"
+            "SELECT id, file_path, source, content_hash, last_error "
+            "FROM items WHERE status='failed'"
         ).fetchall()
-        gone = [r["id"] for r in rows
+        gone = [r for r in rows
                 if not r["file_path"] or not _Path(r["file_path"]).exists()]
         if not gone:
             return 0
+        lost = [
+            r for r in gone
+            if r["source"] == "recorder"
+            and not (r["last_error"] or "").lower().startswith(CANCELLED_MARKER.lower())
+            and not self.sent_twin(r["content_hash"], r["id"])
+        ]
         with self._immediate() as cur:
             cur.executemany("DELETE FROM items WHERE id=?",
-                            [(i,) for i in gone])
+                            [(r["id"],) for r in gone])
+            if lost:
+                row = cur.execute(
+                    "SELECT value FROM metadata WHERE key=?",
+                    (RECORDER_MISSING_KEY,),
+                ).fetchone()
+                prev = _prior_recorder_missing(row["value"] if row else None)
+                last_path = lost[-1]["file_path"]
+                last_file = (_Path(last_path).name
+                             if last_path and last_path.strip() else "") or "unknown"
+                payload = json.dumps({
+                    "count": prev + len(lost),
+                    "last_file": last_file,
+                    "last_at": now_iso(),
+                })
+                cur.execute(
+                    """INSERT INTO metadata (key, value) VALUES (?,?)
+                       ON CONFLICT(key) DO UPDATE SET value=excluded.value""",
+                    (RECORDER_MISSING_KEY, payload),
+                )
         log.info("cleanup: deleted %d failed row(s) whose file is missing",
                  len(gone))
+        if lost:
+            log.warning(
+                "cleanup: %d recorder file(s) vanished before upload (last: %s)",
+                len(lost), last_file,
+            )
         return len(gone)
 
     def get(self, item_id: int) -> Item | None:

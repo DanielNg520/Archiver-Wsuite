@@ -665,3 +665,90 @@ def test_failed_housekeeping_seam(tmp: Path) -> None:
            "transient sweep does NOT resurrect a cancelled row")
     finally:
         db.close()
+
+    # Missing-recording metadata record (RECORDER_MISSING_KEY).
+    db = _fresh_db()
+    db_path = _db_file(db)
+    try:
+        import json
+        from datetime import datetime, timedelta, timezone
+        from core.store import RECORDER_MISSING_KEY
+
+        ps = PolicyStore(); ps.set(FailedRetryPolicy.KEY, False)
+        cfg = _cfg(db_path, ps, retention=0)
+
+        def _add_row(ident: str, *, source: str = "recorder",
+                     status: str = "failed", present: bool = False,
+                     last_error: str | None = None,
+                     content_hash: str | None = None) -> str:
+            fp = tmp / "rec_miss" / f"{ident}.mp4"
+            if present:
+                _write_media(fp, ident.encode())
+            db.add_item(source=source, platform="x", username="al",
+                        identifier=ident, file_path=str(fp), priority=10,
+                        content_hash=content_hash)
+            db.conn.execute(
+                "UPDATE items SET status=?, attempts=3, last_error=? WHERE id=?",
+                (status, last_error, db.id_of(str(fp))))
+            db.conn.commit()
+            return str(fp)
+
+        arch_fp = _add_row("arch_miss", source="archiver")
+        canc_fp = _add_row("rec_canc", last_error=f"{CANCELLED_MARKER} by user")
+        _add_row("rec_sent", status="sent", content_hash="h_dup")
+        dup_fp = _add_row("rec_dup", content_hash="h_dup")
+        run_housekeeping(db, cfg)
+        ok(_status(db, arch_fp) is None and _status(db, canc_fp) is None
+           and _status(db, dup_fp) is None,
+           "non-counted missing failed rows are still deleted")
+        ok(db.meta_get(RECORDER_MISSING_KEY) is None,
+           "non-counted rows leave missing-recording metadata None")
+
+        miss1 = _add_row("rec_miss1")
+        run_housekeeping(db, cfg)
+        rec = json.loads(db.meta_get(RECORDER_MISSING_KEY) or "{}")
+        ok(_status(db, miss1) is None, "missing failed recorder row is deleted")
+        ok(rec.get("count") == 1 and rec.get("last_file") == "rec_miss1.mp4"
+           and bool(rec.get("last_at")),
+           "first missing recorder loss records count=1, basename, and last_at")
+
+        pres_fp = _add_row("rec_pres", present=True)
+        run_housekeeping(db, cfg)
+        rec = json.loads(db.meta_get(RECORDER_MISSING_KEY) or "{}")
+        ok(_status(db, pres_fp) == "failed", "present failed recorder row is kept")
+        ok(rec.get("count") == 1, "present failed recorder row leaves count unchanged")
+
+        _add_row("rec_miss2")
+        _add_row("rec_miss3")
+        run_housekeeping(db, cfg)
+        rec = json.loads(db.meta_get(RECORDER_MISSING_KEY) or "{}")
+        ok(rec.get("count") == 3, "two more missing recorder rows accumulate count to 3")
+
+        recent_at = (datetime.now(timezone.utc) - timedelta(days=6)).strftime(
+            "%Y-%m-%dT%H:%M:%SZ")
+        db.meta_set(RECORDER_MISSING_KEY, json.dumps({
+            "count": 5, "last_file": "recent.mp4", "last_at": recent_at,
+        }))
+        _add_row("rec_recent")
+        run_housekeeping(db, cfg)
+        rec = json.loads(db.meta_get(RECORDER_MISSING_KEY) or "{}")
+        ok(rec.get("count") == 6, "6-day-old last_at accumulates count to 6")
+
+        old_at = (datetime.now(timezone.utc) - timedelta(days=8)).strftime(
+            "%Y-%m-%dT%H:%M:%SZ")
+        db.meta_set(RECORDER_MISSING_KEY, json.dumps({
+            "count": 5, "last_file": "old.mp4", "last_at": old_at,
+        }))
+        _add_row("rec_expired")
+        run_housekeeping(db, cfg)
+        rec = json.loads(db.meta_get(RECORDER_MISSING_KEY) or "{}")
+        ok(rec.get("count") == 1, "8-day-old last_at restarts count to 1")
+
+        for i, bad in enumerate(("not json", "[]", '{"count": "x"}')):
+            db.meta_set(RECORDER_MISSING_KEY, bad)
+            _add_row(f"rec_bad_{i}")
+            run_housekeeping(db, cfg)
+            rec = json.loads(db.meta_get(RECORDER_MISSING_KEY) or "{}")
+            ok(rec.get("count") == 1, f"malformed meta {bad!r} restarts count to 1")
+    finally:
+        db.close()
