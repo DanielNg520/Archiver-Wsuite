@@ -143,7 +143,7 @@ Single agent doc for this repo. Read first. Traps: `CLAUDE.md`. Architecture: `R
 - Archiver stack is Fedora-only: Mac repo copies, config dirs and Gemini project state deleted; Fedora is the sole deployment (owner, 2026-10-14).
 - Recorder split mode splits by duration (`split_minutes`, default 15, `0` = off; code `split_seconds`) into ordered album parts regardless of size (owner, 2026-11-21).
 - Live recorder `split_minutes = 20` in `$CONFIG/recorder/config.toml`; code default stays 15 (owner, 2026-11-21).
-- Duet segments (resolution change) go to separate files from the solo stream, each part marked duet or solo (owner, 2026-12-21).
+- Duet segments (resolution change) go to separate files from the solo stream; marking rules in the duet/solo marker lines above (owner, 2026-12-21).
 - Loop lanes, X fixes, quiet window and bot-detection protocol: decisions live in [Per-platform-loop-lanes-adr.md](Per-platform-loop-lanes-adr.md).
 - X priority re-injection every 4h only: live `.env` `ARCHIVER_PRIORITY_REINJECT_S=14400`, `ARCHIVER_PRIORITY_REINJECT_USERS=0`; code defaults unchanged (owner, 2026-11-28).
 
@@ -176,7 +176,7 @@ Single agent doc for this repo. Read first. Traps: `CLAUDE.md`. Architecture: `R
 - **Seam:** In `single` mode with `ARCHIVER_MAX_CONCURRENT_PLATFORMS>0`, quiet sleep holds the platform semaphore (default 0 and `lanes` unaffected).
 - **Seam:** `maybe_refresh_instagram_cookies` runs each Instagram lane tick (hourly), rolling `should_refresh_cookies` more often in the 12-48h window (skipped in hybrid mode, live default).
 
-Last audit: 2026-12-21 wrap-up (audited through `bf26191` plus uncommitted `duet_labels`; 1 new finding).
+Last audit: 2026-12-21 wrap-up (audited through `7ed9d91`; 0 new findings).
 
 - Telethon-internal auto-reconnect re-sends the pending ping, so only the manual `_force_reconnect` path needed the `_ping` reset (source read, Telethon 1.45).
 - 2026-11-28 07:01 failure, reconnect, successful retry is the healthy order.
