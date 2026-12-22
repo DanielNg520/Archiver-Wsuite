@@ -130,8 +130,9 @@ Single agent doc for this repo. Read first. Traps: `CLAUDE.md`. Architecture: `R
 - Trap: a plan of `[]` clears `duration_split`, so a file barely over `split_seconds` with one size group passes whole.
 - Parts that mix solo and duet carry one header configuration and switch in-band.
 - Telegram shows a mixed part smoothly but at one size: solo after duet looks stretched sideways (owner's phone, trial C, 2026-12-22).
-- Only duet/solo stretches under 30s end up in mixed parts; alternating short ones can merge into a long mixed part.
-- Ask owner: accept that stretch, or cut at every switch and get more, shorter parts?
+- A mixed part declares its first frames' size: a short group merged into the one before distorts only itself; one opening a part distorts all that follows.
+- Alternating short groups can merge into a long mixed part.
+- Ask owner: after trials D (duet in the middle) and E (duet first), keep a short opening group as its own part instead of merging it forward?
 - Trap: ptr.k04 parts from `1797449127` lost their display times (F54 damage); never use them as playback samples.
 - Trap: ffmpeg's concat demuxer does not reproduce several decoder configurations; append FLV bytes past the 13-byte header, both clips written with `-flvflags no_duration_filesize`.
 - Seam: an old splitter without `cut_times` raises TypeError; `_split_in_process` treats it as a split failure and records backoff.
