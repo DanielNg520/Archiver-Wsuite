@@ -19,7 +19,7 @@ Code is written through TriAPI; Claude plans, checks and applies. TriAPI cost pe
 - `f48-backup/` beside it holds the old yt-dlp archives and `missing-photo-ids.txt`; check those ids against the photo archives after the run, then delete it.
 - `missing-photo-ids.txt` is the only record of the missing posts; the soundtracks were deleted (owner, 2026-12-22).
 - Only when all fixes are done and the dispatcher queue is drained (owner, 2026-12-21), and the Wi-Fi check below passes.
-- After the run also check posts `7574315841924140318`, `7720788749738593569`, `7363464080406990098`: live, never saved, absent from `missing-photo-ids.txt`.
+- After the run also check posts `7574315841924140318`, `7720788749738593569`: live, never saved, absent from `missing-photo-ids.txt`.
 - Skip names no longer on the roster.
 - For each: `ItemStore.rearm_full_history("tiktok", user)` and `platforms.close_walk`; the loop then walks them. Delete the list afterwards.
 - Expect a batch of old posts to be sent.

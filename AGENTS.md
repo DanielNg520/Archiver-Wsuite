@@ -3,6 +3,13 @@
 Single agent doc for this repo. Read first. Traps: `CLAUDE.md`. Architecture: `README.md`. Code map: `DESIGN.md`.
 
 ## Findings
+- F52 [high · 1 · 2026-12-22→2026-12-22] autosplitter `split_video`: duet parts list the solo decoder config first; players reading only that one show black or garbage (verified by simulation).
+  - Fix, tried on 3 real parts: pass each part through MPEG-TS and back to MP4 (`-c copy`); one config, all packets kept, 0 decode errors.
+  - Parts mixing solo and duet then rely on in-band configs; Telegram playback of those is unverified.
+- F53 [medium · 1 · 2026-12-22→2026-12-22] `drain.album_item_captions`: labels on every item make Telegram hide the album caption (verified on msgs 42313-42322).
+  - Ask owner: one caption on the first item that lists the duet parts, instead of a label per part?
+- F54 [medium · 1 · 2026-12-22→2026-12-22] Split recordings sent between 2026-12-21 10:02 and the 2026-12-22 09:00 splitter fix stutter: display times lost (verified on `_fakeoppa_1797950644`).
+  - Ask owner: repair and resend? Originals are gone; rebuilding times from the H.264 frame order is untested.
 - F39 [medium · 2 · 2026-12-04→2026-12-04] `recorder record` (bot `/record`): hung hours after `InstanceLock`, before `tiktok.lock`; cause unknown (verified). Next time: `kill -USR1 <pid>`, read `~/.local/log/record/<handle>.log`.
 
 ## Commands
@@ -124,6 +131,7 @@ Single agent doc for this repo. Read first. Traps: `CLAUDE.md`. Architecture: `R
 
 ## Decisions
 
+- TikTok `longdesaint88890703` removed from the suite, files included (owner, 2026-12-22). Ask owner: remove X `Longdesaint` too?
 - Single silent videos stay Telegram GIFs; only album items get `nosound_video=True` (owner, 2026-12-11).
 - `unsorted/` `HMd2fxGWMAAJ_S6.jpg` and `photo_6199662636559962635_y.jpg` stay as-is; their sort warnings are expected (owner, 2026-12-11).
 - Duet cut plan: a trailing post-jump scrap stays its own part, even with fewer streams (owner, 2026-12-21).
@@ -191,8 +199,7 @@ Single agent doc for this repo. Read first. Traps: `CLAUDE.md`. Architecture: `R
 - Next: the first unticked session in its Progress list; one session each. Delete the file when all are done (owner, 2026-12-21).
 
 ### Duet/solo markers
-- Watch: first labelled split album; unverified how Telegram clients show per-item captions inside a grouped album.
-- Seam: Telegram reports 640x1280 for 720x1280 duet parts (server attribute); unverified whether playback is affected.
+- Next: F52, then F53 and F54 once the owner answers.
 - Real sample parts: msgs 42266 (solo), 42267/42271 (duet) of ptr.k04; re-download to re-test `duet_labels`.
 
 - **Watch:** fast-album `media rejected by destination (album` should drop near zero (was 19/21 for albums with silent videos); residual rejections still retry natively.
