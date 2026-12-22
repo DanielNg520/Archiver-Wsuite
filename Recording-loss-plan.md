@@ -46,7 +46,7 @@ Code is written through TriAPI; Claude plans, checks and applies. TriAPI cost pe
 ## Re-run full history (owner approved, 2026-12-21)
 - Users: `$CONFIG/archiver-suite/f47-rearm-users.txt`: failed walks (F47) plus users with photo posts never fetched (F48).
 - `f48-backup/` beside it holds the old yt-dlp archives and `missing-photo-ids.txt`; check those ids against the photo archives after the run, then delete it.
-- Ask owner: delete the leftover `.mp3`/`.m4a` soundtracks in `~/.archive/tiktok` (513 MB, never uploaded) after the photos are recovered?
+- `missing-photo-ids.txt` is the only record of the missing posts; the soundtracks were deleted (owner, 2026-12-22).
 - Only when all fixes are done and the dispatcher queue is drained (owner, 2026-12-21), and the Wi-Fi check below passes.
 - Skip names no longer on the roster.
 - For each: `ItemStore.rearm_full_history("tiktok", user)` and `platforms.close_walk`; the loop then walks them. Delete the list afterwards.
