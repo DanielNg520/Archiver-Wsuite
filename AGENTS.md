@@ -3,6 +3,10 @@
 Single agent doc for this repo. Read first. Traps: `CLAUDE.md`. Architecture: `README.md`. Code map: `DESIGN.md`.
 
 ## Findings
+- F44 [high · 3 · 2026-12-07→2026-12-19] `core/core/media_prep.py`: a racing failed split deletes the other worker's published parts; recordings lost (verified).
+- F45 [medium · 2 · 2026-12-07→2026-12-19] `core/core/store.py`: `delete_failed_missing` erases lost-recording rows, so `ops health` reports nothing (verified).
+- F46 [medium · 1 · 2026-12-21→2026-12-21] `recorder/recorder/cli.py`: `/record` disables the recorder unit; a reboot or kill mid-recording leaves it off (verified by source).
+- F47 [medium · 1 · 2026-12-21→2026-12-21] `archiver/archiver/platforms.py`: failed TikTok walks close the full-history gate (verified by source).
 - F39 [medium · 2 · 2026-12-04→2026-12-04] `recorder record` (bot `/record`): hung hours after `InstanceLock`, before `tiktok.lock`; cause unknown (verified). Next time: `kill -USR1 <pid>`, read `~/.local/log/record/<handle>.log`.
 
 ## Commands
@@ -158,9 +162,12 @@ Single agent doc for this repo. Read first. Traps: `CLAUDE.md`. Architecture: `R
 - `recorder/` TikTok live recorder: `state.py` loop, `capture.py` yt-dlp, `platforms/` URL resolve + browser fallback, `startup_sweep.py`.
 - `ops/` CLI: install/load/unload/restart/health/watch/update/logrotate/bot; `bot/` ARC Telegram bot (`catalog` command table, `actions` confirm/run, `loop`, `telegram`, `state`); `RUNBOOK.md`.
 - `tests/` `tests/test_seams.py` is the seams runner over `tests/seams/` (topic modules + `_harness.py`), plus the dispatcher stall-backoff test. `tools/` one-off migration/maintenance scripts.
-- Docs: `README.md`, `DESIGN.md`, `USER-GUIDE.md`, `AUTOMATION.md`, `ops/RUNBOOK.md`, per-package `README.md`, `CLAUDE.md`, `Instagram-keep-alive-adr.md`, `Instagram-hybrid-playwright-adr.md`, `Daily-archiver-update-adr.md`, `Per-platform-loop-lanes-adr.md`.
+- Docs: `README.md`, `DESIGN.md`, `USER-GUIDE.md`, `AUTOMATION.md`, `ops/RUNBOOK.md`, per-package `README.md`, `CLAUDE.md`, `Instagram-keep-alive-adr.md`, `Instagram-hybrid-playwright-adr.md`, `Daily-archiver-update-adr.md`, `Per-platform-loop-lanes-adr.md`, `Recording-loss-plan.md` (temporary).
 
 ## Carryover
+
+### [Recording-loss-plan.md](Recording-loss-plan.md) - Active; start here
+- Next: the first unticked session in its Progress list; one session each. Delete the file when all are done (owner, 2026-12-21).
 
 ### Duet/solo markers
 - Watch: first labelled split album; unverified how Telegram clients show per-item captions inside a grouped album.
