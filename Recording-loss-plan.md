@@ -21,7 +21,8 @@ Code is written through TriAPI; Claude plans, checks and applies. TriAPI cost pe
 - Start when the Wi-Fi check below passes and the queue has no failed or sending rows; groups waiting to fill an album may stay pending (owner, 2026-12-22).
 - After the run also check posts `7574315841924140318`, `7720788749738593569`: live, never saved, absent from `missing-photo-ids.txt`.
 - Skip names no longer on the roster.
-- For each: `ItemStore.rearm_full_history("tiktok", user)` and `platforms.close_walk`; the loop then walks them. Delete the list afterwards.
+- All 49 users re-armed 2026-12-23 12:20; do not re-arm again. The TikTok lane walks them on its next passes.
+- Progress: `select username from checkpoints where platform='tiktok' and full_history_done=0`; the run is done when no listed user remains. Then delete the list.
 - Expect a batch of old posts to be sent.
 
 ## Owner: Wi-Fi

@@ -212,7 +212,7 @@ Single agent doc for this repo. Read first. Traps: `CLAUDE.md`. Architecture: `R
 ## Carryover
 
 ### Next (start here)
-- Code queue: empty. Next is the recording-loss plan below, which waits on its Wi-Fi check.
+- Code queue: empty. Next is the recording-loss plan below: the history re-run is in progress; check it, then clean up.
 - Autosplitter is the sibling repo `../autosplitter`, imported in-process.
 - Restart gates and splitter trap:
   - Recorder restart gate: no ffmpeg/ffprobe child of the recorder other than yt-dlp's (post-capture convert or split); a live capture may be cut, the startup sweep queues it.
