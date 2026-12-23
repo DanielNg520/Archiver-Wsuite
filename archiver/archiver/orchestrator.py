@@ -31,6 +31,7 @@ import asyncio
 import json
 import logging
 import random
+import tempfile
 import threading
 import time
 from datetime import datetime, timedelta, timezone
@@ -73,6 +74,8 @@ log = logging.getLogger(__name__)
 # genuinely foreign folder names.
 _BUILTIN_PLATFORM_NAMES = frozenset({"x", "tiktok", "instagram"})
 _RESERVED_OUTPUT_DIR_NAMES = _BUILTIN_PLATFORM_NAMES | {"unsorted"}
+# How often a waiting TikTok lane rechecks the recorder's lock.
+_RECORDER_POLL_S = 30.0
 
 
 def build_platforms(config: Config) -> list[Platform]:
@@ -885,7 +888,9 @@ class Archiver:
                 # reported identically. The gap is also skipped when the
                 # previous scan made no real fetch (retired as banned, ended
                 # not-found, or skipped by a tripped circuit). A configured
-                # quiet-window pause also happens here, before each user.
+                # quiet-window pause also happens here, before each user;
+                # in a supervised loop lane, a TikTok walk waits for an active
+                # recorder lock to clear before downloading.
                 walked = [0]
                 skip_gap = [False]
 
@@ -925,6 +930,32 @@ class Archiver:
                                       "before @%s", platform.name, gap, username)
                             await asyncio.sleep(gap)
                             slept = True
+                    waited = False
+                    while (platform.name == "tiktok" and on_quiet is not None
+                           and tiktok_lock_held()):
+                        if not waited:
+                            log.info("[%s] recorder is live — waiting before "
+                                     "@%s", platform.name, username)
+                            waited = True
+                        pause = max(
+                            _RECORDER_POLL_S,
+                            quiet_wait_seconds(
+                                getattr(platform, "quiet_hours", None),
+                                salt=platform.name,
+                            ),
+                        )
+                        # The extra poll keeps the shown pause from lapsing
+                        # between rounds.
+                        try:
+                            on_quiet(platform.name,
+                                     time.time() + pause + _RECORDER_POLL_S)
+                        except Exception:
+                            pass   # a status hook must never break the run
+                        await asyncio.sleep(pause)
+                        slept = True
+                    if waited:
+                        log.info("[%s] recorder idle — resuming with @%s",
+                                 platform.name, username)
                     walked[0] += 1
                     skip_gap[0] = False
                     if slept and self._left_roster(platform.name, username):
@@ -1233,6 +1264,7 @@ class Archiver:
                       "skipping download; pending uploads still processed",
                       username)
             new_count = 0
+            incomplete_reason = "recorder live, download skipped"
         else:
             dl = await self._download_with_recovery(platform, username, db)
             if dl.get("_error"):
@@ -1385,10 +1417,10 @@ class Archiver:
                           "Check: ls /Volumes/")
             return False
 
-        probe = out / ".archiver_writetest"
         try:
-            probe.write_text("ok", encoding="utf-8")
-            probe.unlink()
+            # lanes probe concurrently, so the name must be unique
+            with tempfile.TemporaryFile(dir=out) as f:
+                f.write(b"ok")
         except OSError as e:
             log.error("OUTPUT_DIR exists but is not writable: %s (%s)",
                       out, e)

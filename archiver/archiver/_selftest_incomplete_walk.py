@@ -1948,10 +1948,11 @@ def _test_orchestrator_archive_user() -> None:
                     plat_tt.download = orig_tt_dl
                 check(
                     len(tt_calls) == 0
-                    and res_tt.get("status") == "ok"
+                    and res_tt.get("status") == "partial"
+                    and "recorder live" in (res_tt.get("reason") or "")
                     and db.get_last_run("tiktok", "dave") is None
                     and db.needs_full_history("tiktok", "dave") is True,
-                    "6d. _archive_user tiktok with lock held: download skipped, status ok, no last run, full history still needed",
+                    "6d. _archive_user tiktok with lock held: download skipped, status partial with reason, no last run, full history still needed",
                 )
             finally:
                 db.close()

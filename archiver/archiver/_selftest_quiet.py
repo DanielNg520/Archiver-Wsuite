@@ -92,6 +92,10 @@ class _FakeXPlatform(_FakeNoQuietPlatform):
     quiet_hours = (1, 8)
 
 
+class _FakeTikTokPlatform(_FakeNoQuietPlatform):
+    name = "tiktok"
+
+
 def _parse_quiet_env(
     value: str | None,
     *,
@@ -116,6 +120,7 @@ def _run_scan(
     wait_fn: Callable[[int], float],
     *,
     on_quiet: Callable[[str, float], None] | None = None,
+    lock_fn: Callable[[], bool] = lambda: False,
 ) -> tuple[list[tuple[tuple[int, int] | None, str]], list[float], dict]:
     quiet_calls: list[tuple[tuple[int, int] | None, str]] = []
     sleeps: list[float] = []
@@ -129,9 +134,11 @@ def _run_scan(
         return result
 
     orig_live = q.recorder_lock.live_recording_user
+    orig_lock = orch.tiktok_lock_held
     orig_quiet = orch.quiet_wait_seconds
     orig_sleep = orch.asyncio.sleep
     q.recorder_lock.live_recording_user = lambda: (False, None)
+    orch.tiktok_lock_held = lock_fn
     orch.quiet_wait_seconds = fake_quiet
     orch.asyncio.sleep = fake_sleep
     try:
@@ -158,6 +165,7 @@ def _run_scan(
             )
     finally:
         q.recorder_lock.live_recording_user = orig_live
+        orch.tiktok_lock_held = orig_lock
         orch.quiet_wait_seconds = orig_quiet
         orch.asyncio.sleep = orig_sleep
 
@@ -285,9 +293,143 @@ def _test_scan() -> None:
     )
 
 
+def _test_recorder_wait() -> None:
+    plat6 = _FakeTikTokPlatform()
+    hook6: list[tuple[str, float]] = []
+    held_downloads6: list[int] = []
+    lock6_calls = 0
+
+    def lock6() -> bool:
+        nonlocal lock6_calls
+        lock6_calls += 1
+        if lock6_calls <= 3:
+            held_downloads6.append(len(plat6.order))
+            return True
+        return False
+
+    _, sleeps6, res6 = _run_scan(
+        plat6,
+        lambda _n: 0.0,
+        on_quiet=lambda name, until: hook6.append((name, until)),
+        lock_fn=lock6,
+    )
+    check(
+        sorted(plat6.order) == ["a", "b", "c"],
+        "case 6: all three users downloaded once each after lock released",
+    )
+    check(
+        all(res6.get(f"tiktok/{u}", {}).get("status") == "ok" for u in plat6.users),
+        "case 6: all three user results have status 'ok'",
+    )
+    check(
+        sleeps6.count(orch._RECORDER_POLL_S) == 3,
+        "case 6: exactly three sleeps of _RECORDER_POLL_S",
+    )
+    check(
+        len(hook6) == 3 and all(name == "tiktok" for name, _ in hook6),
+        "case 6: on_quiet called 3 times with name 'tiktok'",
+    )
+    check(
+        held_downloads6 == [0, 0, 0],
+        "case 6: nothing downloaded while lock was held",
+    )
+
+    plat7 = _FakeTikTokPlatform()
+    hook7: list[tuple[str, float]] = []
+    lock7_calls = 0
+
+    def lock7() -> bool:
+        nonlocal lock7_calls
+        lock7_calls += 1
+        return lock7_calls <= 2
+
+    _, sleeps7, _ = _run_scan(
+        plat7,
+        lambda n: 3600.0 if n == 2 else 0.0,
+        on_quiet=lambda name, until: hook7.append((name, until)),
+        lock_fn=lock7,
+    )
+    check(
+        sleeps7.count(3600.0) == 1,
+        "case 7: recorded sleeps include 3600.0 once",
+    )
+    check(
+        sleeps7.count(orch._RECORDER_POLL_S) == 1,
+        "case 7: recorded sleeps include _RECORDER_POLL_S once",
+    )
+    check(
+        sorted(plat7.order) == ["a", "b", "c"],
+        "case 7: all three users downloaded",
+    )
+
+    plat8 = _FakeTikTokPlatform()
+    _, sleeps8, res8 = _run_scan(
+        plat8,
+        lambda _n: 0.0,
+        lock_fn=lambda: True,
+    )
+    check(not plat8.order, "case 8: nothing downloaded when lock held without hook")
+    check(
+        orch._RECORDER_POLL_S not in sleeps8,
+        "case 8: no sleep of _RECORDER_POLL_S without hook",
+    )
+    check(
+        all(
+            res8.get(f"tiktok/{u}", {}).get("status") == "partial"
+            and "recorder live" in res8.get(f"tiktok/{u}", {}).get("reason", "")
+            for u in plat8.users
+        ),
+        "case 8: every status is 'partial' with 'recorder live' in reason",
+    )
+
+    plat9 = _FakeNoQuietPlatform()
+    hook9: list[tuple[str, float]] = []
+    _, sleeps9, res9 = _run_scan(
+        plat9,
+        lambda _n: 0.0,
+        on_quiet=lambda name, until: hook9.append((name, until)),
+        lock_fn=lambda: True,
+    )
+    check(
+        orch._RECORDER_POLL_S not in sleeps9 and not hook9,
+        "case 9: non-tiktok platform does not wait on tiktok lock",
+    )
+    check(
+        sorted(plat9.order) == ["a", "b", "c"],
+        "case 9: all three users downloaded",
+    )
+    check(
+        all(res9.get(f"x/{u}", {}).get("status") == "ok" for u in plat9.users),
+        "case 9: all three user results have status 'ok'",
+    )
+
+    def _raise_quiet(_name: str, _until: float) -> None:
+        raise RuntimeError("boom")
+
+    plat10 = _FakeTikTokPlatform()
+    lock10_calls = 0
+
+    def lock10() -> bool:
+        nonlocal lock10_calls
+        lock10_calls += 1
+        return lock10_calls <= 1
+
+    _run_scan(
+        plat10,
+        lambda _n: 0.0,
+        on_quiet=_raise_quiet,
+        lock_fn=lock10,
+    )
+    check(
+        sorted(plat10.order) == ["a", "b", "c"],
+        "case 10: raising on_quiet during recorder wait still downloads all three users",
+    )
+
+
 def main() -> int:
     _test_config()
     _test_scan()
+    _test_recorder_wait()
     print(f"ALL PASS ({_checks} checks)")
     return 0
 

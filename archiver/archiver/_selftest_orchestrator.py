@@ -10,9 +10,11 @@ Archiver built with a SimpleNamespace config — no worker machinery, no CLI.
 """
 import sys
 import asyncio
+import concurrent.futures
 import logging
 import tempfile
 import types
+import unittest.mock
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -691,6 +693,31 @@ def main() -> int:
           "lane run does not warn on another platform's valid override")
     check(sum(1 for w in warnings if '[platform.x.user."typo_user"]' in w) == 1,
           "lane run warns once on a typo override for another platform")
+
+    # _verify_output_dir: concurrent probes and unwritable dir
+    tmp = Path(tempfile.mkdtemp())
+    config, archiver, db, _ = _tmp_archiver(tmp)
+    out_dir = Path(config.output_dir)
+    before = sorted(p.name for p in out_dir.iterdir())
+    try:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
+            probe_results = list(
+                pool.map(lambda _: archiver._verify_output_dir(), range(400))
+            )
+        after = sorted(p.name for p in out_dir.iterdir())
+        with unittest.mock.patch(
+            "tempfile.TemporaryFile",
+            side_effect=PermissionError(13, "denied"),
+        ):
+            unwritable = archiver._verify_output_dir()
+    finally:
+        db.close()
+    check(len(probe_results) == 400 and all(r is True for r in probe_results),
+          "_verify_output_dir returns True across 400 concurrent calls")
+    check(after == before,
+          "_verify_output_dir leaves output_dir entries unchanged")
+    check(unwritable is False,
+          "_verify_output_dir returns False when output_dir is unwritable")
 
     print(f"\nALL PASS ({_checks} checks)")
     return 0

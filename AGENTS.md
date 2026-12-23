@@ -4,9 +4,6 @@ Single agent doc for this repo. Read first. Traps: `CLAUDE.md`. Architecture: `R
 
 ## Findings
 - F39 [medium · 2 · 2026-12-04→2026-12-04] `recorder record` (bot `/record`): hung hours after `InstanceLock`, before `tiktok.lock`; cause unknown (verified). Next time: `kill -USR1 <pid>`, read `~/.local/log/record/<handle>.log`.
-- F60 [medium · 1 · 2026-12-23→2026-12-23] `archiver/orchestrator.py` `_archive_user`: a TikTok user reached while `tiktok.lock` is held loses its turn until the next pass (verified, live).
-  - The skip logs only at debug and reports `✓ ok`; 48 of 67 users got no download in run #2. Slows the history re-run.
-  - Fix proposal: status `skipped`, and retry skipped users in the same pass once the lock is free.
 
 ## Commands
 
@@ -235,6 +232,8 @@ Single agent doc for this repo. Read first. Traps: `CLAUDE.md`. Architecture: `R
 - **Seam:** splitter edits are imported lazily from the sibling checkout; a process that already split keeps old code until restarted.
 - **Watch:** First live user add should log `Users added (...); restarting archiver service`, then start cleanly; verified only by selftest and temporary systemd unit.
 - **Seam:** Single mode passes no `quiet_cb`, so `ops health` renders a quiet pause as `scanning <p>/@<user>` with no quiet hint.
+- **Seam:** the TikTok lane pauses before a user while `tiktok.lock` is held (`_RECORDER_POLL_S`); `ops health` shows it as `quiet`, resuming within a minute.
+- **Seam:** one-off and single-mode runs do not wait: they skip the download and report `partial`; a `skipped` status would count toward lane failures.
 - **Seam:** IG stories lane (`run_stories`) has no quiet check; harmless while sweeper is off, revisit if re-enabled.
 - **Seam:** In `single` mode with `ARCHIVER_MAX_CONCURRENT_PLATFORMS>0`, quiet sleep holds the platform semaphore (default 0 and `lanes` unaffected).
 - **Seam:** `maybe_refresh_instagram_cookies` runs each Instagram lane tick (hourly), rolling `should_refresh_cookies` more often in the 12-48h window (skipped in hybrid mode, live default).

@@ -242,9 +242,10 @@ author-filtered parent tweets write no files/sidecars; `image-filter` drops
 reaction GIFs), so `/with_replies` runs first run, then every random 30-45
 days (`x_deepwalk:<user>`, `X_DEEP_WALK_DAYS`, default 30, 0 = every pass). IG is
 deliberately left without it (no second pass; its 0-new passes already finish in
-~2 min). While the recorder is actively recording TikTok, the archiver skips the
-TikTok *download* step (it reads the recorder's lockfile); uploads of existing
-TikTok backlog still proceed.
+~2 min). While the recorder is actively recording TikTok, the archiver's TikTok
+lane waits and resumes when the recording ends (it reads the recorder's lockfile);
+a one-off run skips the *download* step instead. Uploads of existing TikTok
+backlog still proceed.
 
 Adding a user restarts the `archiver` service by itself, about 3–6 minutes after
 the last addition, so the new user is scanned soon.
