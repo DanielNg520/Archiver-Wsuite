@@ -4,13 +4,10 @@ Single agent doc for this repo. Read first. Traps: `CLAUDE.md`. Architecture: `R
 
 ## Findings
 - F39 [medium · 2 · 2026-12-04→2026-12-04] `recorder record` (bot `/record`): hung hours after `InstanceLock`, before `tiktok.lock`; cause unknown (verified). Next time: `kill -USR1 <pid>`, read `~/.local/log/record/<handle>.log`.
-- F59 [medium · 1 · 2026-12-22→2026-12-22] `recorder/state.py` `_remux_for_telegram`: `.flv` remuxes into a visible `.mp4`; a stop mid-remux leaves both (verified, live).
-  - Startup sweep registers both; only identical bytes dedup. A shortened twin queues twice, into one album when split (verified, temp-dir run).
-  - Unverified: whether a real stop leaves a shortened twin. Fix: always remux to the hidden temp, rename onto `.mp4`, then unlink the source.
 
 ## Commands
 
-- Tests: `python tools/setup_test_venv.py` once, then `PYTHONPATH="core:archiver:recorder:dispatcher:ops" PYTHONUTF8=1 .venv-test/bin/python3 tests/test_seams.py` (342 checks).
+- Tests: `python tools/setup_test_venv.py` once, then `PYTHONPATH="core:archiver:recorder:dispatcher:ops" PYTHONUTF8=1 .venv-test/bin/python3 tests/test_seams.py` (346 checks).
 - Trap: selftests without their own isolation (e.g. `core._selftest_media_prep`) write the live `locks_dir`; run them with `ARCHIVER_CONFIG_HOME=<tmp>`.
 - Ops selftests: `PYTHONPATH=core:ops PYTHONUTF8=1 .venv-test/bin/python3 -m ops._selftest_bot` (also `_selftest_bot_p2`, `_selftest_health`); not in `test_seams.py`.
 - Selftests: `PYTHONPATH=core:recorder PYTHONUTF8=1 .venv-test/bin/python3 -m recorder._selftest_<name>`; same pattern per package.
@@ -85,7 +82,7 @@ Single agent doc for this repo. Read first. Traps: `CLAUDE.md`. Architecture: `R
 - Recorder `wait()` exit codes: -1 clean stop, -2 dead stream (zero bytes), -3 stall guard (`stall_timeout_s`, default 300); all three end the reconnect loop.
 - Recorder discards segments under `RECORDER_MIN_SEGMENT_BYTES` (default 1MB) before remux; logs `discarded_stub`.
 - Media writers publish atomically (convert stages hidden `.<name>` via `.tgtmp`, rename reveals; split parts hidden until published; send-time temp dotfile); sweep dotfile/extension filters plus Seams 6/7 keep debris out.
-- Exception to atomic publishing: the recorder `.flv` remux (F59).
+- Recorder remux: hidden `.<stem>._tmp.mp4`, rename, then source unlink; the startup sweep deletes leftover temps by `REMUX_TMP_SUFFIX`.
 - `recorder record --user X` reloads the service on every exit path; `--no-reload` only when the caller reloads itself.
 - `ops unload recorder` also SIGTERMs a manual `recorder record` (`health.foreground_pid`), touching `recorder_suppress_reload_flag` so it skips its reload.
 - `recorder record` stops the service with `ops unload recorder --keep-enabled`, so a reboot mid-recording brings it back; plain `ops unload` still disables.
@@ -215,7 +212,7 @@ Single agent doc for this repo. Read first. Traps: `CLAUDE.md`. Architecture: `R
 ## Carryover
 
 ### Next (start here)
-- Code queue: F59. Then the recording-loss plan below, which waits on the owner's Wi-Fi.
+- Code queue: empty. Next is the recording-loss plan below, which waits on its Wi-Fi check.
 - Autosplitter is the sibling repo `../autosplitter`, imported in-process.
 - Restart gates and splitter trap:
   - Recorder restart gate: no ffmpeg/ffprobe child of the recorder other than yt-dlp's (post-capture convert or split); a live capture may be cut, the startup sweep queues it.

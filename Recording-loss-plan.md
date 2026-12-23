@@ -27,7 +27,9 @@ Code is written through TriAPI; Claude plans, checks and applies. TriAPI cost pe
 ## Owner: Wi-Fi
 - Owner is away from home (2026-12-21); reboot the AT&T gateway on return. If drops return, turn off band steering or use Ethernet.
 - The gateway steers this machine to 5 GHz, where authentication times out; about 1,500 drops a day since 2026-12-20.
-- Check: under 20 `no lease` events in the last 24 hours: `journalctl -u NetworkManager --since "24 hours ago" | grep -c "no lease"`. Last one seen 2026-12-22 12:14.
+- Check: under 20 `no lease` events in the last 24 hours: `journalctl -u NetworkManager --since "24 hours ago" | grep -c "no lease"`.
+- Each break logs 4 `no lease` lines. 2026-12-22 12:15 to 2026-12-23 10:30: 19 breaks of 2 to 6 s, 76 lines, so the check fails.
+- Ask owner: count breaks instead of lines, and accept short breaks, so the re-run can start?
 
 ## Every session
 - Before coding: recheck callers. After: relevant selftests plus all seam checks.

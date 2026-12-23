@@ -62,6 +62,20 @@ def test_startup_sweep_seam(tmp: Path) -> None:
         debris_f = _write_media(out / "dave" / ("dave_debris.mp4" + media_prep._TMP_SUFFIX),
                                 b"IN-PROGRESS-DEBRIS-BYTES")
 
+        # (g) leftover hidden remux temp (.<stem>._tmp.mp4) from a killed remux
+        #     next to dave_crash.flv → sweep deletes it without registering it.
+        remux_tmp_f = _write_media(
+            out / "dave" / (".dave_crash" + startup_sweep.REMUX_TMP_SUFFIX),
+            b"KILLED-REMUX-TEMP-BYTES",
+        )
+
+        # (h) unrelated hidden media file → sweep leaves it untouched and
+        #     unregistered.
+        hidden_other_f = _write_media(
+            out / "dave" / "._dave_other.mp4",
+            b"UNRELATED-HIDDEN-MEDIA-BYTES",
+        )
+
         db.close()   # sweep opens its own ItemStore on the same file
 
         # Policy ON so the sent leftover is actually removed (uses a temp config).
@@ -86,6 +100,14 @@ def test_startup_sweep_seam(tmp: Path) -> None:
                "in-progress conversion debris NOT registered into the shared table")
             ok(debris_f.exists(),
                "in-progress conversion debris left on disk untouched")
+            ok(not remux_tmp_f.exists(),
+               "leftover hidden remux temp deleted from disk")
+            ok(not db2.has_file_path(str(remux_tmp_f)),
+               "leftover hidden remux temp NOT registered into the shared table")
+            ok(hidden_other_f.exists(),
+               "unrelated hidden media file left on disk untouched")
+            ok(not db2.has_file_path(str(hidden_other_f)),
+               "unrelated hidden media file NOT registered into the shared table")
         finally:
             db2.close()
     finally:

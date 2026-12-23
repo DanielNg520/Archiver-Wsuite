@@ -55,6 +55,7 @@ from .config import RecorderConfig
 from .enqueue import recorder_caption
 from .lock import TikTokLock
 from .platforms.base import LivePlatform
+from .startup_sweep import REMUX_TMP_SUFFIX
 from .unstartable import UnstartableTracker
 
 log = logging.getLogger(__name__)
@@ -128,17 +129,10 @@ def _remux_for_telegram(src: Path) -> Path:
         log.warning("remux: %s missing or empty — nothing to convert", src.name)
         return src
 
-    # If src is already .mp4 we can't overwrite it while ffmpeg reads it,
-    # so write to a temp name and rename over it after. The temp is a DOTFILE
-    # ('.<stem>._tmp.mp4'): if a kill interrupts the remux mid-write, the leftover
-    # must NOT look like a recording — both output_files() and the startup sweep
-    # skip dotfiles, so a hidden temp can't be re-enqueued as a phantom row.
-    if src.suffix.lower() == ".mp4":
-        tmp = src.with_name("." + src.stem + "._tmp.mp4")
-        final = src
-    else:
-        tmp = src.with_suffix(".mp4")
-        final = tmp
+    # The temp is always a dotfile, so output_files() and the startup sweep
+    # never take a partial remux for a recording; the sweep deletes leftovers.
+    tmp = src.with_name("." + src.stem + REMUX_TMP_SUFFIX)
+    final = src.with_suffix(".mp4")
 
     cmd = [
         "ffmpeg", "-y", "-loglevel", "error",
@@ -165,18 +159,21 @@ def _remux_for_telegram(src: Path) -> Path:
         tmp.unlink(missing_ok=True)
         return src
 
+    # Replace first, delete source last so a kill at any point leaves the
+    # recording visible under some name.
     try:
-        src.unlink()
+        tmp.replace(final)
     except OSError as e:
-        log.debug("remux: could not remove source %s: %s", src.name, e)
+        log.warning("remux: rename %s → %s failed: %s — keeping original",
+                    tmp.name, final.name, e)
+        tmp.unlink(missing_ok=True)
+        return src
 
-    if tmp != final:
+    if final != src:
         try:
-            tmp.rename(final)
+            src.unlink()
         except OSError as e:
-            log.warning("remux: rename %s → %s failed: %s — using tmp path",
-                        tmp.name, final.name, e)
-            return tmp
+            log.debug("remux: could not remove source %s: %s", src.name, e)
 
     log.info("remux → %s", final.name, extra={"ev": "remux"})
     return final

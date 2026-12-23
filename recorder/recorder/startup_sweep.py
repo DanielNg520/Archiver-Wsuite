@@ -8,6 +8,7 @@ queue agree, so nothing a previous run left behind is silently stranded:
   1. delete every *.log under the output dir — the per-recording yt-dlp logs
      (recorder.capture writes one beside each stream). They are never uploaded
      and accumulate forever otherwise; a fresh start wants a clean tree.
+     Leftover remux temps (.<stem>._tmp.mp4) are deleted too.
 
   2. for every media file, make the queue reflect reality:
        - already SENT (uploaded, but the file wasn't deleted)  → delete it now
@@ -57,6 +58,10 @@ from core.files import MEDIA_EXTENSIONS  # noqa: E402
 from core import media_prep  # noqa: E402
 
 _RECORDING_EXTS = MEDIA_EXTENSIONS | media_prep.CONVERTIBLE_VIDEO_EXTS
+
+# Hidden temp file the recorder remuxes a finished capture into before renaming
+# it onto <stem>.mp4; a leftover means the recorder died mid-remux.
+REMUX_TMP_SUFFIX = "._tmp.mp4"
 
 
 @dataclass
@@ -212,7 +217,15 @@ def sweep(output_dir: str, db_path: str | None = None,
     store = ItemStore.open(db_path)
     try:
         for f in sorted(root.rglob("*")):
-            if not f.is_file() or f.name.startswith(".") or _in_active_dir(f):
+            if not f.is_file() or _in_active_dir(f):
+                continue
+            if f.name.startswith("."):
+                if f.name.endswith(REMUX_TMP_SUFFIX):
+                    try:
+                        f.unlink()
+                        log.info("startup-sweep: deleted leftover remux temp %s", f.name)
+                    except OSError as e:
+                        log.warning("startup-sweep: could not delete remux temp %s: %s", f.name, e)
                 continue
             if f.suffix.lower() not in _RECORDING_EXTS:
                 continue

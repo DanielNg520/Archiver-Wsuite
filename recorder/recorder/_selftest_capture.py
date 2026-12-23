@@ -29,6 +29,7 @@ import tempfile
 import threading
 import time
 from pathlib import Path
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
@@ -236,31 +237,92 @@ def test_remux_keeps_source_on_empty_output(tmp: Path, monkeypatch_run) -> None:
           "no empty .mp4 left masquerading as the recording")
 
 
-def test_inplace_remux_temp_is_hidden(tmp: Path, monkeypatch_run) -> None:
-    print("\n── remux: in-place .mp4 temp is a dotfile (no phantom on kill) ──")
+def test_remux_temp_is_hidden(tmp: Path, monkeypatch_run) -> None:
+    print("\n── remux: temp is a dotfile for .mp4 and .flv (no phantom on kill) ──")
     tmp.mkdir(parents=True, exist_ok=True)
-    src = tmp / "clip_1234.mp4"
-    src.write_bytes(b"\0" * 4096)
-    seen: dict = {}
+    payload = b"\x01" * 2048
 
     class _R:
         returncode = 0
         stderr = b""
 
-    def _fake_run(cmd, **k):
-        # ffmpeg's last positional arg is the output path; record + create it so
-        # the remux "succeeds" and we can inspect the temp name it chose.
-        out = Path(cmd[-1])
-        seen["out"] = out
-        out.write_bytes(b"\0" * 2048)
-        return _R()
+    for suffix, stem in ((".mp4", "clip_1234"), (".flv", "clip_5678")):
+        src = tmp / f"{stem}{suffix}"
+        target = tmp / f"{stem}.mp4"
+        src.write_bytes(b"\0" * 4096)
+        seen: dict = {}
 
-    monkeypatch_run(_fake_run)
-    st._remux_for_telegram(src)
-    # A hidden temp is excluded by both output_files() and the startup sweep,
-    # so an interrupted remux can never resurrect as a phantom recording.
-    check(seen["out"].name.startswith("."),
-          f"in-place remux temp is hidden ({seen['out'].name})")
+        def _fake_run(cmd, **k):
+            # ffmpeg's last positional arg is the output path; record + create it so
+            # the remux "succeeds" and we can inspect the temp name it chose.
+            out = Path(cmd[-1])
+            seen["out"] = out
+            seen["src_exists"] = src.exists()
+            if suffix == ".flv":
+                seen["target_exists"] = target.exists()
+            out.write_bytes(payload)
+            return _R()
+
+        monkeypatch_run(_fake_run)
+        res = st._remux_for_telegram(src)
+        temp = seen.get("out")
+        # A hidden temp is excluded by both output_files() and the startup sweep,
+        # so an interrupted remux can never resurrect as a phantom recording.
+        check(temp is not None and temp.name.startswith("."),
+              f"{suffix} remux temp is hidden ({temp.name if temp else None})")
+        check(seen.get("src_exists") is True,
+              f"{suffix} source still exists during remux")
+        if suffix == ".flv":
+            check(seen.get("target_exists") is False,
+                  "no visible .mp4 appears before rename for .flv source")
+        check(res == target,
+              f"{suffix} remux returns {target.name}")
+        check(target.exists() and target.read_bytes() == payload,
+              f"{suffix} remux output holds fake output bytes (2048 long)")
+        if suffix == ".flv":
+            check(not src.exists(),
+                  ".flv source removed after remux")
+        leftover = [p.name for p in tmp.iterdir() if p.name.startswith(".")]
+        check(not leftover,
+              f"{suffix} remux leaves no dotfile ({leftover})")
+
+
+def test_remux_keeps_source_until_renamed(tmp: Path, monkeypatch_run) -> None:
+    print("\n── remux: replace OSError keeps source and cleans temp ──")
+    tmp.mkdir(parents=True, exist_ok=True)
+    orig = b"\0" * 4096
+    payload = b"\x01" * 2048
+
+    class _R:
+        returncode = 0
+        stderr = b""
+
+    for suffix, stem in ((".flv", "keep_flv"), (".mp4", "keep_mp4")):
+        src = tmp / f"{stem}{suffix}"
+        src.write_bytes(orig)
+        seen: dict = {}
+
+        def _fake_run(cmd, **k):
+            Path(cmd[-1]).write_bytes(payload)
+            return _R()
+
+        def _fail_replace(self: Path, target: str | os.PathLike[str]) -> Path:
+            seen["src_exists"] = src.exists()
+            raise OSError("boom")
+
+        monkeypatch_run(_fake_run)
+        with patch.object(Path, "replace", autospec=True, side_effect=_fail_replace):
+            res = st._remux_for_telegram(src)
+
+        check(seen.get("src_exists") is True,
+              f"{suffix} source existed at rename time")
+        check(res == src,
+              f"{suffix} remux returns source path on replace OSError")
+        check(src.exists() and src.read_bytes() == orig,
+              f"{suffix} source retains original 4096 bytes")
+        leftover = [p.name for p in tmp.iterdir() if p.name.startswith(".")]
+        check(not leftover,
+              f"{suffix} remux leaves no dotfile on replace OSError ({leftover})")
 
 
 def test_enqueue_skips_vanished_file(tmp: Path) -> None:
@@ -457,7 +519,8 @@ def main() -> int:
             st.subprocess.run = fn
         try:
             test_remux_keeps_source_on_empty_output(root / "rx2", _set)
-            test_inplace_remux_temp_is_hidden(root / "rx3", _set)
+            test_remux_temp_is_hidden(root / "rx3", _set)
+            test_remux_keeps_source_until_renamed(root / "rx4", _set)
         finally:
             st.subprocess.run = orig_run
 
