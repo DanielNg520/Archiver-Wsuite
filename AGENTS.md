@@ -4,6 +4,9 @@ Single agent doc for this repo. Read first. Traps: `CLAUDE.md`. Architecture: `R
 
 ## Findings
 - F39 [medium · 2 · 2026-12-04→2026-12-04] `recorder record` (bot `/record`): hung hours after `InstanceLock`, before `tiktok.lock`; cause unknown (verified). Next time: `kill -USR1 <pid>`, read `~/.local/log/record/<handle>.log`.
+- F60 [medium · 1 · 2026-12-23→2026-12-23] `archiver/orchestrator.py` `_archive_user`: a TikTok user reached while `tiktok.lock` is held loses its turn until the next pass (verified, live).
+  - The skip logs only at debug and reports `✓ ok`; 48 of 67 users got no download in run #2. Slows the history re-run.
+  - Fix proposal: status `skipped`, and retry skipped users in the same pass once the lock is free.
 
 ## Commands
 
